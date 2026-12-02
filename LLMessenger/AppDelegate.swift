@@ -791,7 +791,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if serviceID == "telegram" {
             // Clean up SQLite rollback journals left by a previously crashed
-            // adapter process. Pyrogram opens session.session and sees the
+            // adapter process. The adapter opens session.session and sees the
             // .session-journal file as "another writer mid-transaction",
             // failing with "database is locked" even when no process holds it.
             let sessionDir = NSHomeDirectory() + "/.config/llmessenger/data/telegram"

@@ -86,7 +86,7 @@ final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
         // SIGTERM, then wait until the process actually exits and closes its
         // file handles. Without this wait, a fast respawn (e.g. user clicks
         // Retry now twice or registerAdapter is called twice) races the old
-        // process for any single-writer resources — Pyrogram's
+        // process for any single-writer resources — the Telegram adapter's
         // session.session SQLite file is the canonical example, where the
         // second adapter sees "database is locked" because the first still
         // holds the descriptor.
