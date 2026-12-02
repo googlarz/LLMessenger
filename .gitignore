@@ -12,3 +12,15 @@ build/
 
 # stray derived-data log
 .derived-data-log-*
+
+# internal working documents, kept locally only
+/CLAUDE.md
+/AGENTS.md
+/SPEC.md
+/docs/PRD.md
+/docs/PRODUCTION_READINESS.md
+/docs/plans/
+/docs/superpowers/
+/docs/security/
+/docs/launch/
+/docs/performance/
