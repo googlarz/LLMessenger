@@ -179,7 +179,7 @@ Cloud backends are strictly opt-in. **Local-only mode** (Settings → AI & Priva
 ```
   Adapters ──► iMessage   ~/Library/Messages/chat.db (FSEvents, real-time)
                Signal     local signal-mcp daemon         │
-               Telegram   bundled adapter binary          │  poll (30s)
+               Telegram   adapter you build (Telethon)    │  poll (30s)
                Slack      Web API, multi-workspace        │
                WhatsApp   WhatsApp Desktop's local store (read-only)
                                         │                 │
@@ -296,7 +296,15 @@ Code signing requires a paid Apple Developer account, and this is a free communi
 - An AI backend: Ollama, On-Device AI, or an Anthropic/OpenAI key
 - **iMessage** — needs Full Disk Access
 - **Signal** *(optional)* — [signal-mcp](https://github.com/googlarz/signal-mcp) running locally
-- **Telegram** *(optional)* — bundled adapter, interactive sign-in from Settings
+- **Telegram** *(optional)* — a small helper you build once; it is not in the release download. Needs Python 3 and an API ID and hash from [my.telegram.org](https://my.telegram.org):
+
+  ```bash
+  adapters/telegram/build.sh
+  mkdir -p ~/.config/llmessenger/adapters/telegram
+  cp adapters/telegram/dist/telegram-adapter ~/.config/llmessenger/adapters/telegram/
+  ```
+
+  Then restart LLMessenger and sign in under Settings → Services → Telegram.
 - **Slack** *(optional)* — your own Slack app's user token, multi-workspace supported
 - **WhatsApp** *(optional, read-only)* — WhatsApp Desktop installed and signed in, plus Full Disk Access
 

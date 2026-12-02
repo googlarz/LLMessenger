@@ -37,6 +37,13 @@ jobs:
       - name: Security audit
         run: scripts/security-audit.sh
 
+      - name: Telegram adapter tests
+        working-directory: adapters/telegram
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -q -r requirements.txt
+          .venv/bin/python -m unittest test_adapter
+
       - name: Verify test registration
         run: scripts/check-test-registration.sh
 
