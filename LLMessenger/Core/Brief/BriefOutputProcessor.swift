@@ -27,7 +27,7 @@ enum BriefOutputProcessor {
         guard !parsed.cards.isEmpty else { throw BriefEngineValidationError.emptyCards }
 
         let sourceMessagesByID = Dictionary(
-            sourceMessages.map { ($0.messageId, $0) },
+            sourceMessages.map { ($0.identity, $0) },
             uniquingKeysWith: { first, _ in first }
         )
         var validCards: [BriefCard] = []
@@ -37,11 +37,12 @@ enum BriefOutputProcessor {
                 continue
             }
 
+            func sourceMessage(_ id: String) -> Message? {
+                sourceMessagesByID[Message.Identity(service: service, conversationId: card.conversationId, messageId: id)]
+            }
+
             let validSourceIDs = card.sourceMessageIds.filter { messageID in
-                guard !messageID.isEmpty, let source = sourceMessagesByID[messageID] else {
-                    return false
-                }
-                return source.conversationId == card.conversationId
+                !messageID.isEmpty && sourceMessage(messageID) != nil
             }
             let droppedCount = card.sourceMessageIds.count - validSourceIDs.count
             if droppedCount > 0 {
@@ -53,9 +54,8 @@ enum BriefOutputProcessor {
             }
 
             let validQuotes = card.quotes.filter { quote in
-                guard let messageID = quote.messageId,
-                      let source = sourceMessagesByID[messageID] else { return false }
-                return source.conversationId == card.conversationId
+                guard let messageID = quote.messageId else { return false }
+                return sourceMessage(messageID) != nil
             }
             if validQuotes.count < card.quotes.count {
                 print("[BriefOutputProcessor] card \(card.id): dropped \(card.quotes.count - validQuotes.count) unknown quotes")
@@ -93,7 +93,7 @@ enum BriefOutputProcessor {
     static func buildCardRecords(
         _ cards: [BriefCard],
         briefID: Int64,
-        sourceMessagesByService: [String: [String: Message]],
+        sourceMessagesByIdentity: [Message.Identity: Message],
         now: Date = Date()
     ) throws -> (cardRecords: [BriefCardRecord], sources: [BriefCardSource]) {
         var cardRecords: [BriefCardRecord] = []
@@ -135,7 +135,10 @@ enum BriefOutputProcessor {
 
             let quoteMessageIDs = Set(card.quotes.compactMap(\.messageId))
             let sources = card.sourceMessageIds.map { messageID in
-                let message = sourceMessagesByService[card.service]?[messageID]
+                let identity = Message.Identity(
+                    service: card.service, conversationId: card.conversationId, messageId: messageID
+                )
+                let message = sourceMessagesByIdentity[identity]
                 let quote = card.quotes.first { $0.messageId == messageID }
                 return BriefCardSource(
                     id: nil,

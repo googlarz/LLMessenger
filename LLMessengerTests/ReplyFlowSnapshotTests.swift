@@ -29,9 +29,9 @@ final class ReplyFlowSnapshotTests: XCTestCase {
     private func seed(_ state: AppState, service: String, conv: String, name: String,
                       _ lines: [(sender: String, text: String, minutesAgo: Double, sent: Bool)]) throws {
         try state.database.dbQueue.write { d in
-            for line in lines {
+            for (index, line) in lines.enumerated() {
                 var m = Message(id: nil, briefId: nil, service: service, conversationId: conv,
-                                conversationName: name, messageId: "\(conv)-\(UUID().uuidString)",
+                                conversationName: name, messageId: "\(conv)-fixture-\(index)",
                                 sender: line.sender, text: line.text,
                                 timestamp: SnapshotClock.anchor.addingTimeInterval(-line.minutesAgo * 60), isSent: line.sent)
                 try m.insert(d)
@@ -62,16 +62,11 @@ final class ReplyFlowSnapshotTests: XCTestCase {
 
     // MARK: - Renderer (mirrors DesignSnapshotTests.render)
 
-    private var outputDir: URL {
-        let tag = ProcessInfo.processInfo.environment["SNAPSHOT_TAG"] ?? "current"
-        let testsDir = URL(fileURLWithPath: String(#filePath)).deletingLastPathComponent()
-        return testsDir.deletingLastPathComponent()
-            .appendingPathComponent("docs/design/snapshots/\(tag)", isDirectory: true)
-    }
-
     private func render<V: View>(_ view: V, size: NSSize, name: String,
                                  appearance: NSAppearance.Name = .darkAqua) throws {
+        let previousReduceMotion = Theme.forceReduceMotion
         Theme.forceReduceMotion = true
+        defer { Theme.forceReduceMotion = previousReduceMotion }
         let hosting = NSHostingView(rootView: view)
         hosting.frame = NSRect(origin: .zero, size: size)
         let window = NSWindow(contentRect: hosting.frame, styleMask: [.borderless],
@@ -86,11 +81,11 @@ final class ReplyFlowSnapshotTests: XCTestCase {
             return XCTFail("Could not create bitmap rep for \(name)")
         }
         hosting.cacheDisplay(in: hosting.bounds, to: rep)
-        guard let png = rep.representation(using: .png, properties: [:]) else {
-            return XCTFail("PNG encode failed for \(name)")
-        }
-        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
-        try png.write(to: outputDir.appendingPathComponent("\(name).png"))
+        // The composer sizes itself to its content, so only the width is fixed;
+        // the requested height is the most it may take.
+        XCTAssertLessThanOrEqual(rep.size.height, size.height, name)
+        try SnapshotArtifacts.shared.write(
+            rep, expectedSize: NSSize(width: size.width, height: rep.size.height), name: name)
     }
 
     private func composer(_ state: AppState) throws -> some View {

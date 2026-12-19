@@ -81,6 +81,59 @@ final class MessageIngestionCoordinatorTests: XCTestCase {
         XCTAssertEqual(count, 1)
     }
 
+    @MainActor
+    func testTelegramDialogsWithSameNativeIDKeepTheirOwnBriefSources() async throws {
+        let db = try makeDB()
+        let coordinator = MessageIngestionCoordinator(database: db)
+        let repository = BriefRepository(database: db)
+        let adapter = IngestionTestAdapter(serviceID: "telegram")
+        let dialogs = ["channel-one", "channel-two"]
+        let timestamp = Date()
+        adapter.result = AdapterFetchResult(conversations: dialogs.map { dialog in
+            AdapterConversation(id: dialog, name: dialog, type: .group, messages: [
+                AdapterMessage(id: "42", sender: "Alice", text: "Text from \(dialog)", timestamp: timestamp)
+            ])
+        })
+        let config = FetchConfig(mode: .byTime(since: timestamp.addingTimeInterval(-60)))
+        let first = try await coordinator.ingest(service: "telegram", adapter: adapter, config: config)
+        XCTAssertEqual(first.newMessages.map(\.conversationId).sorted(), dialogs)
+        let replay = try await coordinator.ingest(service: "telegram", adapter: adapter, config: config)
+        XCTAssertTrue(replay.newMessages.isEmpty)
+        let count = try await db.dbQueue.read { try Message.fetchCount($0) }
+        XCTAssertEqual(count, 2)
+
+        let existing = try repository.storeMessages(from: adapter.result, service: "telegram")
+        XCTAssertEqual(existing.map(\.conversationId).sorted(), dialogs)
+        XCTAssertEqual(Set(existing.compactMap(\.id)), Set(first.newMessages.compactMap(\.id)))
+
+        let cards = dialogs.map { dialog in
+            """
+            {"id":"\(dialog)","service":"telegram","conversationId":"\(dialog)",
+             "conversationTitle":"\(dialog)","headline":"Update","priority":"low",
+             "counts":{"messages":1,"threads":1,"people":1},"summary":"New message.",
+             "actionItems":[],"quotes":[],"sourceMessageIds":["42"]}
+            """
+        }.joined(separator: ",")
+        let client = MockLLMClient()
+        client.response = LLMResponse(
+            text: """
+                {"total_messages":2,"total_threads":2,"total_people":1,"cards":[\(cards)]}
+                """, inputTokens: 10, outputTokens: 10
+        )
+        let engine = BriefEngine(database: db, client: client, model: "test", basePrompt: "BASE")
+        let result = try await engine.processNewMessages()
+        let briefID = try XCTUnwrap(result)
+        for dialog in dialogs {
+            let sources = try repository.fetchSourcesWithMessages(
+                briefID: briefID, service: "telegram", conversationID: dialog, sourceMessageIds: ["42"]
+            )
+            XCTAssertEqual(sources.count, 1)
+            XCTAssertEqual(sources.first?.message?.conversationId, dialog)
+            XCTAssertEqual(sources.first?.message?.text, "Text from \(dialog)")
+            XCTAssertEqual(sources.first?.source.messageRowId, first.newMessages.first { $0.conversationId == dialog }?.id)
+        }
+    }
+
     func testConcurrentMatchingRequestsShareOneFetchAndOnePublication() async throws {
         let db = try makeDB()
         let coordinator = MessageIngestionCoordinator(database: db)

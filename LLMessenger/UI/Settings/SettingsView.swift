@@ -50,6 +50,7 @@ struct SettingsView: View {
     var onBuild7DaySummaries: (() async -> Void)? = nil
     var onSyncContacts: (() async -> Void)? = nil
     var onRetryService: ((String) async -> Void)? = nil
+    var onTelegramSignIn: ((String, String) async throws -> SubprocessAdapter?)? = nil
     var onScheduleChanged: (() -> Void)? = nil
     var unsavedGuard: SettingsUnsavedGuard? = nil
     @ObservedObject var selection: SettingsPaneSelection
@@ -72,6 +73,7 @@ struct SettingsView: View {
          onBuild7DaySummaries: (() async -> Void)? = nil,
          onSyncContacts: (() async -> Void)? = nil,
          onRetryService: ((String) async -> Void)? = nil,
+         onTelegramSignIn: ((String, String) async throws -> SubprocessAdapter?)? = nil,
          onScheduleChanged: (() -> Void)? = nil,
          unsavedGuard: SettingsUnsavedGuard? = nil,
          selection: SettingsPaneSelection) {
@@ -80,6 +82,7 @@ struct SettingsView: View {
         self.onBuild7DaySummaries = onBuild7DaySummaries
         self.onSyncContacts = onSyncContacts
         self.onRetryService = onRetryService
+        self.onTelegramSignIn = onTelegramSignIn
         self.onScheduleChanged = onScheduleChanged
         self.unsavedGuard = unsavedGuard
         self.selection = selection
@@ -125,7 +128,8 @@ struct SettingsView: View {
             ServiceSettingsTab(model: servicesModel,
                                onBuild7DaySummaries: onBuild7DaySummaries,
                                onSyncContacts: onSyncContacts,
-                               onRetryService: onRetryService)
+                               onRetryService: onRetryService,
+                               onTelegramSignIn: onTelegramSignIn)
         case .behavior:
             SubTabbedPane(tabs: ["Writing & Appearance", "Priority Rules"], sub: $behaviorSubTab) { sub in
                 if sub == 0 {

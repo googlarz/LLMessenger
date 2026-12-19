@@ -12,6 +12,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
     var onBuild7DaySummaries: (() async -> Void)?
     var onSyncContacts: (() async -> Void)?
     var onRetryService: ((String) async -> Void)?
+    var onTelegramSignIn: ((String, String) async throws -> SubprocessAdapter?)?
     var onScheduleChanged: (() -> Void)?
     let unsavedGuard = SettingsUnsavedGuard()
 
@@ -53,6 +54,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
             onBuild7DaySummaries: { [weak self] in await self?.onBuild7DaySummaries?() },
             onSyncContacts: { [weak self] in await self?.onSyncContacts?() },
             onRetryService: { [weak self] svc in await self?.onRetryService?(svc) },
+            onTelegramSignIn: { [weak self] apiId, apiHash in
+                try await self?.onTelegramSignIn?(apiId, apiHash)
+            },
             onScheduleChanged: { [weak self] in self?.onScheduleChanged?() },
             unsavedGuard: unsavedGuard,
             selection: paneSelection

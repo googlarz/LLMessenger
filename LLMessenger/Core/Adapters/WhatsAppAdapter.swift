@@ -144,7 +144,7 @@ final class WhatsAppAdapter: MessengerAdapter, @unchecked Sendable {
             since = date
             limit = nil
         case .byCount(let last):
-            // Not expressible against this schema without a bound; mirror iMessage.
+            // Keep the same seven-day bound as the time-based fetch.
             since = now().addingTimeInterval(-Self.maxHistory)
             limit = last
         }
@@ -155,7 +155,14 @@ final class WhatsAppAdapter: MessengerAdapter, @unchecked Sendable {
         let rows: [Row]
         do {
             rows = try await openStore().read { db in
-                try Row.fetchAll(db, sql: Self.messageSQL, arguments: [sinceRef])
+                let arguments: StatementArguments
+                if let limit {
+                    db.add(function: Self.acceptedMessageKey)
+                    arguments = [sinceRef, limit]
+                } else {
+                    arguments = [sinceRef]
+                }
+                return try Row.fetchAll(db, sql: Self.messageQuery(limit: limit), arguments: arguments)
             }
         } catch {
             switch Self.classify(error) {
@@ -171,7 +178,6 @@ final class WhatsAppAdapter: MessengerAdapter, @unchecked Sendable {
 
         var accumulator = ConversationAccumulator()
         var seen = Set<String>()
-        var accepted: [(AdapterMessage, jid: String, name: String, type: ConversationType)] = []
         for row in rows {
             guard let jid: String = row["jid"],
                   let stanza: String = row["stanza"],
@@ -213,11 +219,7 @@ final class WhatsAppAdapter: MessengerAdapter, @unchecked Sendable {
                 timestamp: Date(timeIntervalSince1970: date + kCoreDataEpochOffset),
                 isFromMe: fromMe
             )
-            accepted.append((message, jid, chatName, isGroup ? .group : .dm))
-        }
-
-        for entry in (limit.map { Array(accepted.suffix($0)) } ?? accepted) {
-            accumulator.add(entry.0, conversationID: entry.jid, name: entry.name, type: entry.type)
+            accumulator.add(message, conversationID: jid, name: chatName, type: isGroup ? .group : .dm)
         }
         return AdapterFetchResult(conversations: accumulator.finish())
     }
@@ -293,7 +295,7 @@ final class WhatsAppAdapter: MessengerAdapter, @unchecked Sendable {
     private func validateStoreSchema() async throws {
         try await openStore().read { db in
             // Prepare the fetch statement to resolve all tables and columns without reading rows.
-            _ = try db.makeStatement(sql: Self.messageSQL)
+            _ = try db.makeStatement(sql: Self.messageQuery(limit: nil))
         }
     }
 
@@ -326,8 +328,41 @@ final class WhatsAppAdapter: MessengerAdapter, @unchecked Sendable {
         return bytes[18] == 2 && bytes[19] == 2
     }
 
+    // Match the Swift row decoder and Set<String> identity before SQLite
+    // de-duplicates and applies the count. Ill-typed rows have no key.
+    private static var acceptedMessageKey: DatabaseFunction {
+        DatabaseFunction("wa_accepted_key", argumentCount: 5, pure: true) { values in
+            guard let jid = String.fromDatabaseValue(values[0]),
+                  let stanza = String.fromDatabaseValue(values[1]),
+                  Double.fromDatabaseValue(values[2]) != nil else { return nil }
+            let type = Int64.fromDatabaseValue(values[3]) ?? 0
+            if textTypes.contains(Int(type)), String.fromDatabaseValue(values[4]) == nil {
+                return nil
+            }
+            return messageID(chatJID: jid, stanzaID: stanza).precomposedStringWithCanonicalMapping
+        }
+    }
+
+    static func messageQuery(limit: Int?) -> String {
+        guard limit != nil else { return messageSQL + "\nORDER BY date ASC, pk ASC" }
+        return """
+            WITH candidates AS (
+                \(messageSQL)
+            ), keyed AS (
+                SELECT *, wa_accepted_key(jid, stanza, date, mtype, text) AS accepted_key
+                FROM candidates
+            ), ranked AS (
+                SELECT *, ROW_NUMBER() OVER (PARTITION BY accepted_key ORDER BY date ASC, pk ASC) AS copy
+                FROM keyed WHERE accepted_key IS NOT NULL
+            )
+            SELECT * FROM (
+                SELECT * FROM ranked WHERE copy = 1 ORDER BY date DESC, pk DESC LIMIT ?
+            ) ORDER BY date ASC, pk ASC
+            """
+    }
+
     private static let messageSQL = """
-        SELECT m.ZSTANZAID AS stanza, m.ZTEXT AS text, m.ZMESSAGETYPE AS mtype, m.ZISFROMME AS from_me,
+        SELECT m.Z_PK AS pk, m.ZSTANZAID AS stanza, m.ZTEXT AS text, m.ZMESSAGETYPE AS mtype, m.ZISFROMME AS from_me,
                m.ZMESSAGEDATE AS date, m.ZPUSHNAME AS push_name, m.ZFROMJID AS from_jid,
                c.ZCONTACTJID AS jid, c.ZPARTNERNAME AS partner,
                gm.ZCONTACTNAME AS gm_name, gm.ZFIRSTNAME AS gm_first, gm.ZMEMBERJID AS gm_jid
@@ -340,6 +375,5 @@ final class WhatsAppAdapter: MessengerAdapter, @unchecked Sendable {
           AND m.ZMESSAGEDATE > ?
           AND COALESCE(c.ZHIDDEN, 0) = 0 AND COALESCE(c.ZREMOVED, 0) = 0
           AND (c.ZCONTACTJID LIKE '%@s.whatsapp.net' OR c.ZCONTACTJID LIKE '%@g.us' OR c.ZCONTACTJID LIKE '%@lid')
-        ORDER BY m.ZMESSAGEDATE ASC, m.Z_PK ASC
         """
 }

@@ -214,6 +214,7 @@
 		B3C7906C6B6EC42D776CBACB /* RuleSuggestionEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CE58F9A928E0FBB67F56C61 /* RuleSuggestionEngine.swift */; };
 		B3CF5BF36060C33F25099D53 /* ChatViewModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47B8A33ADE90F0EC79A61D4D /* ChatViewModelTests.swift */; };
 		B47F50B3DD0A86EE369C8549 /* BriefListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17E2FC6E580C483A5220F007 /* BriefListView.swift */; };
+		B553C275B4F9C640BD268BDC /* TelegramSignInTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E666FB35C7D802CC435A626A /* TelegramSignInTests.swift */; };
 		B69FC59BC25181FC0389FB9D /* SlackWorkspacesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 724CEB5405989BE4B7824CA8 /* SlackWorkspacesView.swift */; };
 		B7ACF391434E213937F6616B /* MCPToolbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17170E18DEEF1D622E080809 /* MCPToolbox.swift */; };
 		B85703706B8EBB6DAEDDC4D9 /* RealtimeMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 916BA52111C08C100B18B060 /* RealtimeMonitor.swift */; };
@@ -573,6 +574,7 @@
 		E43E417C20E15D0D48AFF4A8 /* DeskView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeskView.swift; sourceTree = "<group>"; };
 		E4EAC3FF4C541A3244CB0AA7 /* ActionAuditLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActionAuditLog.swift; sourceTree = "<group>"; };
 		E57E89D590DFB17E9E8E1AB3 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		E666FB35C7D802CC435A626A /* TelegramSignInTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelegramSignInTests.swift; sourceTree = "<group>"; };
 		E7B9A2A0119C6CF2FBFB58EC /* ProductionReadinessPerformanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProductionReadinessPerformanceTests.swift; sourceTree = "<group>"; };
 		E82D9B6A89CA7BF31CBF04C4 /* DesignSnapshotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignSnapshotTests.swift; sourceTree = "<group>"; };
 		E9C4728BC854087743AC6F15 /* ActFeedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActFeedView.swift; sourceTree = "<group>"; };
@@ -893,6 +895,7 @@
 				4339D722ABA82426AC4C4C47 /* SnapshotClock.swift */,
 				D2154C9B35956879197B12AC /* SubprocessAdapterTests.swift */,
 				F27CBD218CE0D49903AC0ECE /* SystemInvariantTests.swift */,
+				E666FB35C7D802CC435A626A /* TelegramSignInTests.swift */,
 				5F69DC4F7EF352372B772592 /* ThemeContrastTests.swift */,
 				4AA482D96958E0318C90A65F /* TokenEstimatorTests.swift */,
 				C0A78EB37A3D1DA67AEAA44C /* TriageEngineTests.swift */,
@@ -1627,6 +1630,7 @@
 				3BD902DD7EB422E775F33E25 /* SnapshotClock.swift in Sources */,
 				0AA8FC1D3F625AABF5777C9F /* SubprocessAdapterTests.swift in Sources */,
 				6590441FCAED6F40B1C1E6A9 /* SystemInvariantTests.swift in Sources */,
+				B553C275B4F9C640BD268BDC /* TelegramSignInTests.swift in Sources */,
 				584C3FF7AF2C12A31F171709 /* ThemeContrastTests.swift in Sources */,
 				14FE45F20B4DB3E6B9B229D5 /* TokenEstimatorTests.swift in Sources */,
 				3C7658D3BBAF61E5DB14CB07 /* TriageEngineTests.swift in Sources */,

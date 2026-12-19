@@ -7,7 +7,7 @@ actor TriageEngine {
     private let llmClient: any LLMClient
     private let llmModel: String
     private let notificationManager: NotificationManager
-    private var inFlightMessageKeys: Set<String> = []
+    private var inFlightMessageKeys: Set<Message.Identity> = []
 
     init(
         db: AppDatabase,
@@ -32,13 +32,14 @@ actor TriageEngine {
             .filter({ !$0.isSent })
             .max(by: { $0.timestamp < $1.timestamp })
         else { return }
-        let messageKey = "\(service)\u{1F}\(newest.messageId)"
+        let messageKey = Message.Identity(service: service, conversationId: conversationId, messageId: newest.messageId)
         guard inFlightMessageKeys.insert(messageKey).inserted else { return }
         defer { inFlightMessageKeys.remove(messageKey) }
 
         let alreadyTriaged = try await db.dbQueue.read { database in
             try TriageEvent
                 .filter(Column("service") == service)
+                .filter(Column("conversationId") == conversationId)
                 .filter(Column("messageId") == newest.messageId)
                 .fetchCount(database) > 0
         }

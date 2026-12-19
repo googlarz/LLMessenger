@@ -40,6 +40,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var agentEngine: AgentEngine?
     var llmGateway: LLMGateway?
     var briefRefreshCoordinator: BriefRefreshCoordinator?
+    private var telegramAdapter: SubprocessAdapter?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Not run under LLMESSENGER_UI_TEST_MODE: marking any window
@@ -216,6 +217,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 await self.retryService(serviceID)
             }
+            settingsController.onTelegramSignIn = { [weak self] apiId, apiHash in
+                guard let self, !DemoSeeder.isActive,
+                      let adapter = self.getTelegramAdapter() else { return nil }
+                // Sign-in can use the helper while Telegram polling is disabled.
+                return try await adapter.prepareTelegramSignIn(apiId: apiId, apiHash: apiHash)
+            }
             settingsController.onScheduleChanged = { [weak self] in
                 guard let self else { return }
                 let settings = SettingsRepository().loadDigestSettings()
@@ -371,8 +378,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             digest.start(settings: SettingsRepository().loadDigestSettings())
 
             // Real-Time Firewall (P3)
+            var monitoredAdapters = state.adapters
+            // Keep a Telegram reference for live re-enabling. The monitor checks
+            // the stored setting on every tick before using it.
+            if monitoredAdapters["telegram"] == nil, !DemoSeeder.isActive {
+                monitoredAdapters["telegram"] = getTelegramAdapter()
+            }
             let monitor = RealtimeMonitor(
-                adapters: state.adapters,
+                adapters: monitoredAdapters,
                 db: db,
                 ingestionCoordinator: engine.ingestionCoordinator,
                 notificationManager: notifications,
@@ -660,6 +673,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         startTask?.cancel()
+        if appState?.adapters["telegram"] == nil {
+            telegramAdapter?.stop()
+        }
         for adapter in appState?.adapters.values ?? [:].values {
             adapter.stop()
         }
@@ -772,6 +788,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        if serviceID == "telegram" {
+            _ = telegramAdapter?.stopUnlessSigningIn()
+        }
+
         // Service-specific auto-repair: don't just tell the user the daemon
         // might be stuck — *fix* it before polling.
         if serviceID == "signal",
@@ -790,7 +810,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         do {
-            try await engine.pollNow(serviceID: serviceID)
+            try await engine.pollNow(serviceID: serviceID, waitForCurrentPoll: serviceID == "telegram")
             state.lastError = nil
         } catch {
             state.lastError = "\(Theme.serviceName(serviceID)) retry failed: \(error.localizedDescription)"
@@ -840,24 +860,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             state.adapters["signal"] = adapter
 
         case "telegram":
-            guard let binaryPath = telegramAdapterPath() else { return }
-            // If a Telegram adapter is already registered, leave it alone — the
-            // engine will call its start() on the next poll, which handles
-            // relaunching a dead subprocess. We used to short-circuit ALL retries
-            // here, but if the previous Telegram process died (broken pipe / crash)
-            // it left the session.session SQLite lock held; the next click of
-            // Retry needs to first stop() the dead adapter so its file handles
-            // close, then re-register.
-            if let existing = state.adapters["telegram"] as? SubprocessAdapter {
-                existing.stop()
+            guard config.enabled else {
+                if let adapter = state.adapters.removeValue(forKey: serviceID) as? SubprocessAdapter {
+                    engine.unregister(serviceID: serviceID, stopAdapter: false)
+                    _ = adapter.stopUnlessSigningIn()
+                }
+                return
             }
-            let adapter = SubprocessAdapter(
-                serviceID: "telegram",
-                adapterPath: binaryPath,
-                config: telegramAdapterConfig()
-            )
-            engine.register(adapter: adapter, config: config)
-            state.adapters["telegram"] = adapter
+            guard let adapter = getTelegramAdapter() else { return }
+            if state.adapters[serviceID] == nil {
+                engine.register(adapter: adapter, config: config)
+                state.adapters[serviceID] = adapter
+            }
 
         case "slack":
             guard !isLocalOnly, !SlackWorkspaceStore.load().isEmpty else { return }
@@ -891,6 +905,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func getTelegramAdapter() -> SubprocessAdapter? {
+        let credentials = telegramCredentials()
+        if let telegramAdapter {
+            telegramAdapter.updateSavedTelegramCredentials(apiId: credentials.apiId, apiHash: credentials.apiHash)
+            return telegramAdapter
+        }
+        guard let binaryPath = telegramAdapterPath() else { return nil }
+        let sessionPath = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/llmessenger/data/telegram/session").path
+        let adapter = SubprocessAdapter(serviceID: "telegram", adapterPath: binaryPath, config: [
+            "api_id": credentials.apiId,
+            "api_hash": credentials.apiHash,
+            "session_path": sessionPath
+        ])
+        telegramAdapter = adapter
+        return adapter
+    }
+
     private func telegramAdapterPath() -> String? {
         let bundled = Bundle.main.path(forResource: "telegram-adapter", ofType: nil)
         if let p = bundled, FileManager.default.fileExists(atPath: p) { return p }
@@ -902,16 +934,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return nil
     }
 
-    private func telegramAdapterConfig() -> [String: Any] {
-        let sessionPath = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/llmessenger/data/telegram/session").path
+    private func telegramCredentials() -> (apiId: String, apiHash: String) {
         let creds = SettingsRepository().loadTelegramCredentials()
-        let apiId   = creds.apiId.isEmpty   ? (ProcessInfo.processInfo.environment["TELEGRAM_API_ID"]   ?? "") : creds.apiId
-        let apiHash = creds.apiHash.isEmpty ? (ProcessInfo.processInfo.environment["TELEGRAM_API_HASH"] ?? "") : creds.apiHash
-        return [
-            "api_id":       apiId,
-            "api_hash":     apiHash,
-            "session_path": sessionPath
-        ]
+        let environment = ProcessInfo.processInfo.environment
+        return (
+            creds.apiId.isEmpty ? (environment["TELEGRAM_API_ID"] ?? "") : creds.apiId,
+            creds.apiHash.isEmpty ? (environment["TELEGRAM_API_HASH"] ?? "") : creds.apiHash
+        )
     }
 }

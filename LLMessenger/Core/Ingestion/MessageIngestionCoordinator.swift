@@ -148,6 +148,7 @@ actor MessageIngestionCoordinator {
                         timestamp: message.timestamp,
                         isSent: message.isFromMe
                     )
+                    // The messages table deduplicates by service, conversation and native ID.
                     try record.insert(db, onConflict: .ignore)
                     if db.changesCount > 0 {
                         newMessages.append(record)

@@ -17,6 +17,7 @@ final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
         var health: AdapterHealthResult.Status = .warning
         var generation = 0
         var stopsInProgress = 0
+        var signingIn = false
     }
 
     private func setHealth(_ health: AdapterHealthResult.Status) {
@@ -25,7 +26,9 @@ final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
 
     private let adapterPath: String
     private let adapterArgs: [String]
-    private let config: [String: Any]
+    private var config: [String: Any]
+    private var savedTelegramCredentials: (apiId: String, apiHash: String)
+    private var restoreTelegramCredentials = false
     private let requestTimeout: TimeInterval
 
     private var process: Process?
@@ -54,6 +57,7 @@ final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
         self.adapterPath = adapterPath
         self.adapterArgs = adapterArgs
         self.config = config
+        self.savedTelegramCredentials = (config["api_id"] as? String ?? "", config["api_hash"] as? String ?? "")
         self.requestTimeout = requestTimeout
         self.ioQueue = DispatchQueue(label: "com.llmessenger.adapter.\(serviceID)", qos: .default)
     }
@@ -66,6 +70,71 @@ final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
         try await performIO { isCancelled in
             try self.startProcess(isCancelled: isCancelled)
         }
+    }
+
+    func prepareTelegramSignIn(apiId: String, apiHash: String) async throws -> SubprocessAdapter {
+        let reserved = lifecycle.withLock { state in
+            guard !state.signingIn, state.stopsInProgress == 0 else { return false }
+            state.signingIn = true
+            return true
+        }
+        guard reserved else {
+            throw AdapterError.initFailed("Telegram helper is already signing in or restarting.")
+        }
+        do {
+            try await performIO { isCancelled in
+                if isCancelled() { throw CancellationError() }
+                let credentials = (apiId, apiHash)
+                self.restoreTelegramCredentials = credentials != self.savedTelegramCredentials
+                self.applyTelegramCredentials(credentials)
+                do {
+                    try self.startProcess(isCancelled: isCancelled)
+                } catch {
+                    self.restoreSavedTelegramCredentials()
+                    throw error
+                }
+            }
+        } catch {
+            lifecycle.withLock { $0.signingIn = false }
+            throw error
+        }
+        return self
+    }
+
+    func finishTelegramSignIn() {
+        // Queue dismissal after any submitted auth request so its response can
+        // still update the polling adapter's auth state.
+        ioQueue.async {
+            self.restoreSavedTelegramCredentials()
+            self.lifecycle.withLock { $0.signingIn = false }
+        }
+    }
+
+    func updateSavedTelegramCredentials(apiId: String, apiHash: String) {
+        ioQueue.async {
+            let credentials = (apiId, apiHash)
+            guard credentials != self.savedTelegramCredentials else { return }
+            self.savedTelegramCredentials = credentials
+            self.restoreTelegramCredentials = false
+            self.applyTelegramCredentials(credentials)
+        }
+    }
+
+    private func restoreSavedTelegramCredentials() {
+        guard restoreTelegramCredentials else { return }
+        restoreTelegramCredentials = false
+        applyTelegramCredentials(savedTelegramCredentials)
+    }
+
+    private func applyTelegramCredentials(_ credentials: (apiId: String, apiHash: String)) {
+        guard config["api_id"] as? String != credentials.apiId ||
+                config["api_hash"] as? String != credentials.apiHash else { return }
+        stopProcess()
+        config["api_id"] = credentials.apiId
+        config["api_hash"] = credentials.apiHash
+        // A poll may have observed healthy status before the queued change ran.
+        // Its fetch can restart the helper even if it skipped start().
+        needsRestart = true
     }
 
     private func startProcess(isCancelled: () -> Bool) throws {
@@ -112,14 +181,26 @@ final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
     }
 
     func stop() {
-        lifecycle.withLock {
-            $0.generation += 1
-            $0.stopsInProgress += 1
+        _ = stop(preserveSignIn: false)
+    }
+
+    func stopUnlessSigningIn() -> Bool {
+        stop(preserveSignIn: true)
+    }
+
+    private func stop(preserveSignIn: Bool) -> Bool {
+        let shouldStop = lifecycle.withLock { state in
+            guard !preserveSignIn || !state.signingIn else { return false }
+            state.generation += 1
+            state.stopsInProgress += 1
+            return true
         }
+        guard shouldStop else { return false }
         ioQueue.sync {
             stopProcess()
             lifecycle.withLock { $0.stopsInProgress -= 1 }
         }
+        return true
     }
 
     private func stopProcess() {
@@ -323,9 +404,10 @@ final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
             }
             let response = try self.exchange(request.fields, timeout: timeout ?? self.requestTimeout,
                                              isCancelled: isCancelled)
-            if self.needsAuth, action == "auth_sign_in" || action == "auth_check_password",
+            if action == "auth_sign_in" || action == "auth_check_password",
                response["success"] as? Bool == true {
                 self.needsAuth = false
+                self.restoreTelegramCredentials = false
                 self.setHealth(.ok)
             }
             return response

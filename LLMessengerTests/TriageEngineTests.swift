@@ -262,6 +262,32 @@ final class TriageEngineTests: XCTestCase {
         XCTAssertEqual(events.count, 1)
     }
 
+    func testTelegramDialogsWithSameNativeIDAreTriagedSeparately() async throws {
+        let db = try makeDB()
+        let mockLLM = TriageMockLLMClient()
+        mockLLM.stubbedResponse = """
+            {"priority":"low","needsReply":false,"reason":"Routine update"}
+            """
+        let engine = TriageEngine(
+            db: db, llmClient: mockLLM, llmModel: "test",
+            notificationManager: await NotificationManager()
+        )
+
+        for dialog in ["first", "second", "first"] {
+            var message = makeMessages()[0]
+            message.service = "telegram"
+            message.conversationId = dialog
+            try await engine.triage(
+                service: message.service, conversationId: dialog, conversationName: dialog,
+                messages: [message], rules: []
+            )
+        }
+
+        let events = try await db.dbQueue.read { db in try TriageEvent.fetchAll(db) }
+        XCTAssertEqual(events.map(\.conversationId).sorted(), ["first", "second"])
+        XCTAssertEqual(mockLLM.callCount, 2)
+    }
+
     func testNewerOutboundMessageDoesNotHideInboundMessage() async throws {
         let db = try makeDB()
         let mockLLM = TriageMockLLMClient()
