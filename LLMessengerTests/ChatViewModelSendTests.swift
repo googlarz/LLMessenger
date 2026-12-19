@@ -94,7 +94,8 @@ final class ChatViewModelSendTests: XCTestCase {
     private func makeVM(db: AppDatabase,
                         mock: MockLLMClient,
                         briefId: Int64) async throws -> (ChatViewModel, Brief) {
-        let appState = AppState(database: db, llmClient: mock, llmModel: "test", basePrompt: "BASE")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "ChatViewModelSendTests-\(UUID())"))
+        let appState = AppState(database: db, llmClient: mock, llmModel: "test", basePrompt: "BASE", defaults: defaults)
         let brief = try appState.repository.fetchBrief(id: briefId)!
         let vm = ChatViewModel(appState: appState)
         try await vm.loadBrief(brief)
@@ -136,6 +137,12 @@ final class ChatViewModelSendTests: XCTestCase {
         let briefId = try await insertBrief(db: db)
         try await insertMessage(db: db, briefId: briefId, convId: "c1", convName: "Alice")
 
+        try await db.dbQueue.write { db in
+            try BriefRepository.insertBriefProvenance(
+                BriefProvenance(conversations: [BriefConversationKey(service: "signal", conversationID: "c1")]),
+                briefID: briefId, db: db
+            )
+        }
         let mock = MockLLMClient()
         mock.response = LLMResponse(text: "Alice needs the address by noon.", inputTokens: 8, outputTokens: 7)
         let (vm, _) = try await makeVM(db: db, mock: mock, briefId: briefId)
@@ -345,27 +352,24 @@ final class ChatViewModelSendTests: XCTestCase {
         try await insertMessage(db: db, briefId: briefId, convId: "asia-dm", convName: "Asia")
 
         let mock = SequenceLLMClient(responses: [
+            LLMResponse(text: "DRAFT: That sounds good to me.", inputTokens: 8, outputTokens: 6),
             LLMResponse(text: #"{"actions":[{"type":"revise_draft","conversationNumber":null,"cardNumber":null,"draftNumber":1,"targetName":null,"message":null,"question":null,"instruction":"make it shorter"}]}"#,
                         inputTokens: 8,
                         outputTokens: 6),
             LLMResponse(text: "ok", inputTokens: 8, outputTokens: 1)
         ])
-        let appState = AppState(database: db, llmClient: mock, llmModel: "test", basePrompt: "BASE")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "ChatViewModelSendTests-\(UUID())"))
+        let appState = AppState(database: db, llmClient: mock, llmModel: "test", basePrompt: "BASE", defaults: defaults)
         let brief = try appState.repository.fetchBrief(id: briefId)!
         let vm = ChatViewModel(appState: appState)
         try await vm.loadBrief(brief)
-        let draftID = UUID()
-        vm.threadItems.append(.replyDraft(id: draftID,
-                                          draft: ReplyDraft(id: draftID,
-                                                            text: "That sounds good to me.",
-                                                            serviceID: "signal",
-                                                            conversationID: "asia-dm",
-                                                            senderName: "Asia")))
+        vm.inputText = "Draft a reply"
+        await vm.send()
         vm.inputText = "make it shorter"
 
         await vm.send()
 
-        XCTAssertEqual(mock.calls.count, 2)
+        XCTAssertEqual(mock.calls.count, 3)
         let drafts = vm.threadItems.compactMap { item -> ReplyDraft? in
             if case .replyDraft(_, let draft) = item { return draft }
             return nil

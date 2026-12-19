@@ -17,6 +17,10 @@ LLMessenger spawns each plugin as a child process and communicates through:
 All messages are UTF-8 encoded. Every JSON object is terminated by a single
 newline (`\n`). Responses must not contain embedded newlines.
 
+Requests may include an optional string `id`. When supplied, echo it unchanged
+in the response, including error responses, so the app can match replies to requests.
+Helpers using the built-in adapter's `init` handshake may omit it in the init reply.
+
 ---
 
 ## Protocol Version Handshake

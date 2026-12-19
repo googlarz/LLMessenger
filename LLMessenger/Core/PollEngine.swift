@@ -87,7 +87,7 @@ final class PollEngine {
                     await self.checkCatchUp(serviceID: serviceID)
                 } catch {
                     self.writeHealth(service: serviceID, status: "error",
-                                     error: error.localizedDescription, updateLastCheck: true)
+                                     error: error.localizedDescription, updateLastCheck: false)
                 }
             }
         }
@@ -143,7 +143,7 @@ final class PollEngine {
             } catch {
                 let failures = (failureCounts[serviceID] ?? 0) + 1
                 failureCounts[serviceID] = failures
-                writeHealth(service: serviceID, status: "error", error: error.localizedDescription, updateLastCheck: true)
+                writeHealth(service: serviceID, status: "error", error: error.localizedDescription, updateLastCheck: false)
                 throw error
             }
         }
@@ -160,11 +160,9 @@ final class PollEngine {
             let failures = (failureCounts[serviceID] ?? 0) + 1
             failureCounts[serviceID] = failures
             NSLog("[PollEngine] %@", "\(serviceID): ingestion failed: \(error.localizedDescription)")
-            // A persistence failure must preserve the previous watermark so the
-            // fetched window is retried. Fetch failures retain the existing behavior.
-            let updateLastCheck = !((error as? MessageIngestionError)?.isPersistenceFailure ?? false)
+            // Keep the entire failed fetch window available for the next poll.
             writeHealth(service: serviceID, status: "error",
-                        error: error.localizedDescription, updateLastCheck: updateLastCheck)
+                        error: error.localizedDescription, updateLastCheck: false)
             throw error
         }
 
@@ -286,14 +284,8 @@ final class PollEngine {
     private func writeHealth(service: String, status: String, error: String?, updateLastCheck: Bool) {
         do {
             try database.dbQueue.write { db in
-                // Preserve the existing lastCheck when updateLastCheck is false (e.g. store() failed
-                // after a successful fetch) so the next poll re-fetches the same time window.
-                let lastCheck: Date
-                if updateLastCheck {
-                    lastCheck = Date()
-                } else {
-                    lastCheck = (try? ServiceHealth.fetchOne(db, key: service)?.lastCheck) ?? Date()
-                }
+                // Preserve a missing watermark too, so first-run retries still look back 48 hours.
+                let lastCheck = updateLastCheck ? Date() : try ServiceHealth.fetchOne(db, key: service)?.lastCheck
                 let health = ServiceHealth(
                     service: service,
                     status: status,

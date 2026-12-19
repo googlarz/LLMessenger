@@ -109,8 +109,9 @@ final class BriefEngine {
 
         // Privacy-excluded conversations never enter a durable job snapshot: a
         // cloud client must not persist work that it is not allowed to process.
+        let client = self.client.bindingProvider()
         let clientIsCloud = BriefPromptAssembler.contentMayLeaveDevice(
-            clientIsCloud: self.client.isCloud,
+            clientIsCloud: client.isCloud,
             mcpEnabled: SettingsRepository().loadMCPServerEnabled())
         let candidateKeys = Array(Set(candidateMessages.map {
             BriefConversationKey(service: $0.service, conversationID: $0.conversationId)
@@ -265,7 +266,6 @@ final class BriefEngine {
 
         // Snapshot @MainActor properties before entering the task group so child tasks
         // use a stable copy and don't race on the `var client` property.
-        let client = self.client
         let model = self.model
         let basePrompt = self.basePrompt
         let briefLanguage = SettingsRepository().loadBriefLanguage()
@@ -276,7 +276,7 @@ final class BriefEngine {
         let results = await withTaskGroup(of: ServiceResult?.self) { group in
             for service in services {
                 let serviceMessages = messagesByService[service] ?? []
-                let episodic = try? repository.recentEpisodicSummarySources(service: service, limit: 3)
+                let episodic = try? episodicContext(service: service, contentMayLeaveDevice: clientIsCloud)
                 let recent = episodic?.summaries ?? []
                 let episodicProvenance = episodic?.provenance ?? BriefProvenance()
                 let signalAdapter = adapters[service] as? SignalCLIAdapter
@@ -632,7 +632,7 @@ final class BriefEngine {
         }
 
         // Snapshot @MainActor properties before entering the task group.
-        let client2 = self.client
+        let client2 = self.client.bindingProvider()
         let model2 = self.model
         let basePrompt2 = self.basePrompt
         let briefLanguage2 = SettingsRepository().loadBriefLanguage()
@@ -745,7 +745,7 @@ final class BriefEngine {
                             .prefix(maximumManualConversations)
                         guard !allowedConversations.isEmpty else { return nil }
 
-                        let episodic = try self.repository.recentEpisodicSummarySources(service: serviceID, limit: 3)
+                        let episodic = try self.episodicContext(service: serviceID, contentMayLeaveDevice: isCloud)
                         let recent = episodic.summaries
                         // A correction carries the headline of a card from another conversation,
                         // so it is held to the same privacy gate as the conversations themselves.
@@ -1003,6 +1003,21 @@ final class BriefEngine {
         updateContactProfiles(from: allCards)
 
         return briefID
+    }
+
+    private nonisolated func episodicContext(
+        service: String, contentMayLeaveDevice: Bool
+    ) throws -> (summaries: [(summary: String, createdAt: Date)], provenance: BriefProvenance) {
+        let recent = try repository.recentEpisodicSummarySources(service: service, limit: 3)
+        guard contentMayLeaveDevice else { return recent }
+
+        let allowed = try repository.recentEpisodicSummaries(service: service, limit: 3, clientIsCloud: true)
+        guard !allowed.isEmpty else { return ([], BriefProvenance()) }
+        if allowed.elementsEqual(recent.summaries, by: { $0 == $1 }) { return recent }
+
+        // Filtering can pull in older summaries whose source keys were not in
+        // the unfiltered result. Keep the approved text and flag the output.
+        return (allowed, BriefProvenance(incomplete: true))
     }
 
     private func persistConversationStates(

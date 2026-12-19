@@ -108,14 +108,7 @@ final class WhatsAppAdapter: MessengerAdapter, @unchecked Sendable {
             throw AdapterError.initFailed(missingStoreReason)
         }
         do {
-            let hasMessages = try await openStore().read { db in
-                try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master WHERE name = 'ZWAMESSAGE'") ?? 0
-            }
-            guard hasMessages > 0 else {
-                throw AdapterError.initFailed(Self.formatChangedReason)
-            }
-        } catch let error as AdapterError {
-            throw error
+            try await validateStoreSchema()
         } catch {
             switch Self.classify(error) {
             case .busy:
@@ -243,9 +236,7 @@ final class WhatsAppAdapter: MessengerAdapter, @unchecked Sendable {
             return AdapterHealthResult(status: .warning, reason: missingStoreReason, retryAfter: nil)
         }
         do {
-            _ = try await openStore().read { db in
-                try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master")
-            }
+            try await validateStoreSchema()
         } catch {
             switch Self.classify(error) {
             case .busy:
@@ -296,6 +287,13 @@ final class WhatsAppAdapter: MessengerAdapter, @unchecked Sendable {
         case .SQLITE_BUSY, .SQLITE_LOCKED: return .busy
         case .SQLITE_CANTOPEN, .SQLITE_PERM, .SQLITE_AUTH: return .permission
         default: return .other
+        }
+    }
+
+    private func validateStoreSchema() async throws {
+        try await openStore().read { db in
+            // Prepare the fetch statement to resolve all tables and columns without reading rows.
+            _ = try db.makeStatement(sql: Self.messageSQL)
         }
     }
 

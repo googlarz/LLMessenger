@@ -7,9 +7,14 @@ import XCTest
 import GRDB
 @testable import LLMessenger
 
-/// Cloud-style client (Local-only chats are excluded from prompts) that records every
-/// prompt and answers with one valid card per conversation block it was shown.
+/// Records each brief prompt and answers with one valid card per conversation block.
 private final class RecordingLLMClient: LLMClient, @unchecked Sendable {
+    let isLocal: Bool
+
+    init(isLocal: Bool = false) {
+        self.isLocal = isLocal
+    }
+
     private let lock = NSLock()
     private var _briefPrompts: [(system: String, user: String)] = []
 
@@ -197,17 +202,40 @@ final class DigestProvenanceTests: XCTestCase {
         XCTAssertEqual(try servedDigestIDs(), [], "both digests involve y")
     }
 
-    func testSummaryFromABriefWithoutProvenanceMakesTheDigestIncomplete() async throws {
+    private func addLegacySummary(_ summary: String) async throws {
         // A brief from before provenance existed, already compressed into a summary.
         try await db.dbQueue.write { d in
             var legacy = Brief(createdAt: Date().addingTimeInterval(-3600), status: "ready",
                                services: "[\"signal\"]", openingSummary: nil, notificationText: "old",
-                               episodicSummary: "Old summary of unknown chats.")
+                               episodicSummary: summary)
             try legacy.insert(d)
         }
+    }
+
+    func testCloudClientWithholdsSummaryWithoutProvenanceAndServesDigest() async throws {
+        let summary = "Old summary of unknown chats."
+        try await addLegacySummary(summary)
         try addMessage("x", id: "x1")
         let briefID = try await build()
-        XCTAssertTrue(client.briefPrompts.last?.system.contains("Old summary of unknown chats.") == true)
+        let prompt = try XCTUnwrap(client.briefPrompts.last)
+        XCTAssertFalse(prompt.system.contains(summary))
+        XCTAssertFalse(prompt.user.contains(summary))
+
+        let recorded = try provenance(of: briefID)
+        XCTAssertFalse(recorded.incomplete)
+        XCTAssertEqual(recorded.conversations, [key("x")])
+        XCTAssertEqual(try servedDigestIDs(), [briefID])
+    }
+
+    func testLocalClientIncludesSummaryWithoutProvenanceAndWithholdsDigest() async throws {
+        let localClient = RecordingLLMClient(isLocal: true)
+        engine = BriefEngine(database: db, client: localClient, model: "m", basePrompt: "B")
+        let summary = "Old summary of unknown chats."
+        try await addLegacySummary(summary)
+        try addMessage("x", id: "x1")
+        let briefID = try await build()
+        let prompt = try XCTUnwrap(localClient.briefPrompts.last)
+        XCTAssertTrue(prompt.system.contains(summary))
 
         let recorded = try provenance(of: briefID)
         XCTAssertTrue(recorded.incomplete)

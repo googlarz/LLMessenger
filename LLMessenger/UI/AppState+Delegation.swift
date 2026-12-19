@@ -7,6 +7,7 @@
 import AppKit
 import Foundation
 import GRDB
+import OSLog
 
 extension AppState {
     // MARK: - P2 Scoped delegation (gated auto-send)
@@ -26,14 +27,16 @@ extension AppState {
         // A "maybe" is the user's call and must never auto-send. (Belt-and-suspenders: maybe is
         // only set on reply actions today, which are non-delegatable anyway.)
         for action in agentActions where action.statusEnum == .pending && !action.isMaybe {
-            guard let id = action.id, armedTimers[id] == nil else { continue }
-            let ctx = fetchConversationContext(service: action.service, conversationId: action.conversationId)
+            guard let id = action.id, armedTimers[id] == nil,
+                  !BriefRepository.requiresManualReview(action) else { continue }
+            let ctx = try? repository.fetchConversationContext(service: action.service,
+                                                               conversationId: action.conversationId)
             let known = isKnownRecipient(service: action.service, conversationId: action.conversationId)
             let decision = AgentDelegation.decide(
                 action: action,
                 context: ctx,
                 isKnownRecipient: known,
-                clientIsLocal: llmClient.isLocal)
+                clientIsLocal: llmClient.isLocal, defaults: defaults)
             guard decision.autoSend else { continue }
             armAutoSend(action)
         }
@@ -73,24 +76,23 @@ extension AppState {
         guard let id = action.id else { return }
         armedTimers[id]?.cancel()
         armedTimers[id] = nil
-        try? repository.disarmAgentAction(id: id)
+        try? repository.disarmAgentAction(id: id, requireManualReview: true)
         reloadAgentActions()
     }
 
     @discardableResult
     func reconcileScheduledActions() -> Bool {
         var changed = false
-        for action in agentActions where action.statusEnum == .scheduled {
-            guard let id = action.id,
-                  let kind = action.scheduledKindEnum,
+        for snapshot in agentActions where snapshot.statusEnum == .scheduled {
+            guard let id = snapshot.id, armedTimers[id] == nil,
+                  let action = try? repository.fetchAgentAction(id: id),
+                  action.statusEnum == .scheduled else { continue }
+            guard let kind = action.scheduledKindEnum,
                   let fireAt = action.scheduledAt else {
-                if let id = action.id {
-                    try? repository.disarmAgentAction(id: id)
-                    changed = true
-                }
+                try? repository.disarmAgentAction(id: id)
+                changed = true
                 continue
             }
-            guard armedTimers[id] == nil else { continue }
             let remaining = fireAt.timeIntervalSinceNow
             if remaining <= 0 {
                 // If the app was not running for the Undo window, prefer safety: put
@@ -110,6 +112,7 @@ extension AppState {
 
     private func armScheduledTimer(actionID id: Int64, kind: AgentActionScheduleKind, delay: TimeInterval) {
         guard armedTimers[id] == nil else { return }
+        trackedSendIDs.insert(id)
         armedTimers[id] = Task { [weak self] in
             try? await Task.sleep(for: .seconds(max(0, delay)))
             guard !Task.isCancelled else { return }
@@ -144,10 +147,11 @@ extension AppState {
         // privacy override may have changed during the 30s undo window — re-running the
         // single decide() gate ensures nothing fires that is no longer authorized. On a
         // failed re-check, revert to pending (manual approval) rather than dropping it.
-        let ctx = fetchConversationContext(service: scheduledAction.service, conversationId: scheduledAction.conversationId)
+        let ctx = try? repository.fetchConversationContext(service: scheduledAction.service,
+                                                           conversationId: scheduledAction.conversationId)
         let known = isKnownRecipient(service: scheduledAction.service, conversationId: scheduledAction.conversationId)
         let decision = AgentDelegation.decide(
-            action: scheduledAction, context: ctx, isKnownRecipient: known, clientIsLocal: llmClient.isLocal)
+            action: scheduledAction, context: ctx, isKnownRecipient: known, clientIsLocal: llmClient.isLocal, defaults: defaults)
         guard decision.autoSend else {
             try? repository.disarmAgentAction(id: actionID)
             reloadAgentActions()
@@ -179,21 +183,40 @@ extension AppState {
         }
         do {
             try await adapter.send(conversationID: action.conversationId, text: sendText)
-            try ActionAuditLog.record(
-                db: database,
-                kind: action.kind,
-                service: action.service,
-                conversationId: action.conversationId,
-                detail: sendText,
-                trigger: .delegated)
-            try repository.updateAgentActionStatus(id: actionID, status: .done, resolvedAt: Date())
-            resolveCommitmentForCompletedAction(action)
-            markCardHandledForConversation(service: action.service, conversationId: action.conversationId)
         } catch {
             try? repository.updateAgentActionStatus(id: actionID, status: .failed, resolvedAt: Date())
             lastError = friendly(error)
+            reloadAgentActions()
+            return
         }
+        resolveCommitmentForCompletedAction(action)
+        markCardHandledForConversation(service: action.service, conversationId: action.conversationId)
+        finishDeliveredSend(action, id: actionID, text: sendText, trigger: .delegated)
         reloadAgentActions()
+    }
+
+    /// After adapter acknowledgement, the execution claim must never become retryable.
+    private func finishDeliveredSend(_ action: AgentAction, id: Int64, text: String,
+                                     trigger: ActionAuditLog.Trigger) {
+        let log = Logger(subsystem: "LLMessenger", category: "Send")
+        let deliveredAt = Date()
+        do {
+            try ActionAuditLog.record(db: database, kind: action.kind, service: action.service,
+                                      conversationId: action.conversationId, detail: text,
+                                      trigger: trigger, now: deliveredAt)
+        } catch {
+            log.error("Could not audit delivered action \(id): \(String(describing: error), privacy: .private)")
+        }
+        do {
+            try repository.updateAgentActionStatus(id: id, status: .done, resolvedAt: deliveredAt)
+        } catch {
+            log.error("Could not persist delivered action \(id): \(String(describing: error), privacy: .private)")
+            // The durable execution claim fences off another send even if the store
+            // rejects the completion write. Give the user the acknowledged outcome.
+            trackedSendIDs.remove(id)
+            userStagedSendIDs.remove(id)
+            showReceipt("Sent to \(action.conversationName) · \(Theme.serviceName(action.service))")
+        }
     }
 
     private func refreshArmedCount() {
@@ -312,22 +335,16 @@ extension AppState {
             guard let self else { return }
             do {
                 try await adapter.send(conversationID: action.conversationId, text: draftText)
-                try ActionAuditLog.record(
-                    db: self.database,
-                    kind: action.kind,
-                    service: action.service,
-                    conversationId: action.conversationId,
-                    detail: draftText,
-                    trigger: .approved)
-                try self.repository.updateAgentActionStatus(id: id, status: .done, resolvedAt: Date())
-                self.resolveCommitmentForCompletedAction(action)
-                self.markCardHandledForConversation(service: action.service, conversationId: action.conversationId)
-                self.reloadAgentActions()
             } catch {
                 try? self.repository.updateAgentActionStatus(id: id, status: .failed, resolvedAt: Date())
                 self.lastError = self.friendly(error)
                 self.reloadAgentActions()
+                return
             }
+            self.resolveCommitmentForCompletedAction(action)
+            self.markCardHandledForConversation(service: action.service, conversationId: action.conversationId)
+            self.finishDeliveredSend(action, id: id, text: draftText, trigger: .approved)
+            self.reloadAgentActions()
         }
     }
 
@@ -383,27 +400,21 @@ extension AppState {
             guard let self else { return }
             do {
                 try await adapter.send(conversationID: action.conversationId, text: replyText)
-                // Best-effort: also hold the slot if access is already granted.
-                if let start = payload.start, let end = payload.end,
-                   await self.ensureCalendarAccess() {
-                    try? await self.calendarActor.createEvent(
-                        title: payload.title, start: start, end: end, notes: payload.notes)
-                }
-                try ActionAuditLog.record(
-                    db: self.database,
-                    kind: action.kind,
-                    service: action.service,
-                    conversationId: action.conversationId,
-                    detail: replyText,
-                    trigger: .approved)
-                try self.repository.updateAgentActionStatus(id: id, status: .done, resolvedAt: Date())
-                self.markCardHandledForConversation(service: action.service, conversationId: action.conversationId)
-                self.reloadAgentActions()
             } catch {
                 try? self.repository.updateAgentActionStatus(id: id, status: .failed, resolvedAt: Date())
                 self.lastError = self.friendly(error)
                 self.reloadAgentActions()
+                return
             }
+            // Best-effort: also hold the slot if access is already granted.
+            if let start = payload.start, let end = payload.end,
+               await self.ensureCalendarAccess() {
+                try? await self.calendarActor.createEvent(
+                    title: payload.title, start: start, end: end, notes: payload.notes)
+            }
+            self.markCardHandledForConversation(service: action.service, conversationId: action.conversationId)
+            self.finishDeliveredSend(action, id: id, text: replyText, trigger: .approved)
+            self.reloadAgentActions()
         }
     }
 

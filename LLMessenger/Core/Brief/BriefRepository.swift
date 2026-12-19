@@ -1288,6 +1288,12 @@ struct BriefRepository: Sendable {
         }
     }
 
+    /// A negative window persists the user's Undo veto. For a manually staged row,
+    /// its magnitude is the window duration (the UI falls back to the manual window).
+    static func requiresManualReview(_ action: AgentAction) -> Bool {
+        (action.scheduledWindow ?? 0) < 0
+    }
+
     /// Arms an action behind an Undo window: status "scheduled" + fire time + schedule origin.
     @discardableResult
     func armAgentActionForAutoSend(id: Int64,
@@ -1298,32 +1304,37 @@ struct BriefRepository: Sendable {
             try db.execute(
                 sql: """
                 UPDATE agentActions
-                SET status = ?, scheduledAt = ?, scheduledKind = ?, scheduledWindow = ?
-                WHERE id = ? AND status = ?
+                SET status = ?, scheduledAt = ?, scheduledKind = ?,
+                    scheduledWindow = CASE WHEN scheduledWindow < 0 THEN -ABS(?) ELSE ? END
+                WHERE id = ? AND status = ? AND (? = 'manual' OR COALESCE(scheduledWindow, 0) >= 0)
                 """,
                 arguments: [
                     AgentActionStatus.scheduled.rawValue,
                     scheduledAt,
                     kind.rawValue,
                     undoWindow,
+                    undoWindow,
                     id,
-                    AgentActionStatus.pending.rawValue
+                    AgentActionStatus.pending.rawValue,
+                    kind.rawValue
                 ])
             return db.changesCount > 0
         }
     }
 
-    /// Cancels an armed scheduled send (user tapped Undo): back to pending, no fire time.
-    func disarmAgentAction(id: Int64) throws {
+    /// Cancels a scheduled send. A user's Undo permanently requires manual review.
+    func disarmAgentAction(id: Int64, requireManualReview: Bool = false) throws {
         try database.dbQueue.write { db in
             try db.execute(
                 sql: """
                 UPDATE agentActions
-                SET status = ?, scheduledAt = NULL, scheduledKind = NULL, scheduledWindow = NULL
+                SET status = ?, scheduledAt = NULL, scheduledKind = NULL,
+                    scheduledWindow = CASE WHEN ? OR scheduledWindow < 0 THEN -1 ELSE NULL END
                 WHERE id = ? AND status = ?
                 """,
                 arguments: [
                     AgentActionStatus.pending.rawValue,
+                    requireManualReview,
                     id,
                     AgentActionStatus.scheduled.rawValue
                 ])
@@ -1337,7 +1348,8 @@ struct BriefRepository: Sendable {
             try db.execute(
                 sql: """
                 UPDATE agentActions
-                SET status = ?, scheduledAt = NULL, scheduledKind = NULL, scheduledWindow = NULL
+                SET status = ?, scheduledAt = NULL, scheduledKind = NULL,
+                    scheduledWindow = CASE WHEN scheduledWindow < 0 THEN -1 ELSE NULL END
                 WHERE id = ? AND status = ?
                 """,
                 arguments: [
@@ -1428,11 +1440,29 @@ struct BriefRepository: Sendable {
                     sql: """
                     UPDATE agentActions
                     SET status = ?, resolvedAt = ?, scheduledAt = NULL,
-                        scheduledKind = NULL, scheduledWindow = NULL
+                        scheduledKind = NULL,
+                        scheduledWindow = CASE WHEN scheduledWindow < 0 THEN -1 ELSE NULL END
                     WHERE id = ?
                     """,
                     arguments: [status.rawValue, resolvedAt, id])
             }
+        }
+    }
+
+    /// Records a missing adapter only while the live action is still pending.
+    func failPendingAgentAction(id: Int64, reason: String) throws -> Bool {
+        try database.dbQueue.write { db in
+            guard let action = try AgentAction.fetchOne(db, key: id),
+                  action.statusEnum == .pending else { return false }
+            try db.execute(
+                sql: """
+                    UPDATE agentActions SET status = ?, resolvedAt = ?, payload = ?
+                    WHERE id = ? AND status = ?
+                    """,
+                arguments: [AgentActionStatus.failed.rawValue, Date(),
+                            action.payloadRecordingFailure(reason) ?? action.payload,
+                            id, AgentActionStatus.pending.rawValue])
+            return db.changesCount > 0
         }
     }
 
@@ -1660,15 +1690,22 @@ extension BriefRepository {
         return result
     }
 
+    func recentEpisodicSummaries(
+        service: String, limit: Int, clientIsCloud: Bool
+    ) throws -> [(summary: String, createdAt: Date)] {
+        try recentEpisodicSummariesWithProvenance(service: service, limit: limit, clientIsCloud: clientIsCloud)
+            .map { ($0.summary, $0.createdAt) }
+    }
+
     /// Recent summaries that may go into a prompt for this kind of client. A summary
     /// is distilled from the conversations that fed its brief, so for a cloud client
     /// it is dropped when any of those conversations is Local-only (or never-draft),
     /// or when its sources are unknown (a brief that predates provenance). Fails
     /// closed: a cloud client gets nothing if the privacy settings cannot be read.
     /// A local client keeps every summary except those from never-draft chats.
-    func recentEpisodicSummaries(
+    func recentEpisodicSummariesWithProvenance(
         service: String, limit: Int, clientIsCloud: Bool
-    ) throws -> [(summary: String, createdAt: Date)] {
+    ) throws -> [(summary: String, createdAt: Date, provenance: BriefProvenance)] {
         try database.dbQueue.read { db in
             let pattern = "%\"" + service + "\"%"
             let briefs = try Brief
@@ -1677,11 +1714,12 @@ extension BriefRepository {
                 .order(Column("createdAt").desc)
                 .fetchCursor(db)
             // Filter first, then count: excluded summaries must not use up the limit.
-            var kept: [(summary: String, createdAt: Date)] = []
+            var kept: [(summary: String, createdAt: Date, provenance: BriefProvenance)] = []
             while kept.count < limit, let brief = try briefs.next() {
                 guard let summary = brief.episodicSummary else { continue }
-                let source = try brief.id.map { try Self.provenance(forBriefID: $0, db: db) } ?? BriefProvenance()
-                if clientIsCloud && (source.incomplete || source.conversations.isEmpty) { continue }
+                var source = try brief.id.map { try Self.provenance(forBriefID: $0, db: db) } ?? BriefProvenance()
+                if source.conversations.isEmpty { source.incomplete = true }
+                if clientIsCloud && source.incomplete { continue }
                 var excluded = false
                 for key in source.conversations {
                     let context = try ConversationContext.fetchOne(
@@ -1691,7 +1729,7 @@ extension BriefRepository {
                         break
                     }
                 }
-                if !excluded { kept.append((summary, brief.createdAt)) }
+                if !excluded { kept.append((summary, brief.createdAt, source)) }
             }
             return kept
         }

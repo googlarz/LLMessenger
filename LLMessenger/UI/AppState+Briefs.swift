@@ -127,7 +127,6 @@ extension AppState {
             await MainActor.run {
                 self.agentActions = actions
                 self.failedSends = failed
-                self.trackedSendIDs.formUnion(actions.filter { $0.statusEnum == .scheduled }.compactMap(\.id))
                 self.noteSettledSends(settled)
                 self.noteBouncedSends(actions)
                 self.mergeConversationContexts(contexts)
