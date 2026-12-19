@@ -23,12 +23,35 @@ struct KeychainStore {
     static let defaultService = "LLMessenger"
     static let defaultAccount = "credentials"
 
+    struct Operations {
+        let read: (CFDictionary) -> Data?
+        let update: (CFDictionary, CFDictionary) -> OSStatus
+        let add: (CFDictionary) -> OSStatus
+        let delete: (CFDictionary) -> OSStatus
+
+        static var system: Self {
+            Self(
+                read: { query in
+                    var result: AnyObject?
+                    guard SecItemCopyMatching(query, &result) == errSecSuccess else { return nil }
+                    return result as? Data
+                },
+                update: SecItemUpdate,
+                add: { SecItemAdd($0, nil) },
+                delete: SecItemDelete
+            )
+        }
+    }
+
     let service: String
     let account: String
+    private let operations: Operations
 
-    init(service: String = Self.defaultService, account: String = Self.defaultAccount) {
+    init(service: String = Self.defaultService, account: String = Self.defaultAccount,
+         operations: Operations = .system) {
         self.service = service
         self.account = account
+        self.operations = operations
     }
 
     // MARK: - Public interface (same as before — callers unchanged)
@@ -53,7 +76,7 @@ struct KeychainStore {
     }
 
     func deleteStore() {
-        SecItemDelete(searchQuery() as CFDictionary)
+        _ = operations.delete(searchQuery() as CFDictionary)
     }
 
     // MARK: - Migration from individual items
@@ -71,18 +94,21 @@ struct KeychainStore {
             kSecReturnData as String:  true,
             kSecMatchLimit as String:  kSecMatchLimitOne
         ]
-        var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data,
+        guard let data = operations.read(query as CFDictionary),
               let value = String(data: data, encoding: .utf8) else { return }
-        try? set(account: account, value: value)
-        // Clean up old item.
+        do {
+            try set(account: account, value: value)
+            guard try get(account: account) == value else { return }
+        } catch {
+            return
+        }
+        // Clean up the legacy item only after confirming the merged copy.
         let del: [String: Any] = [
             kSecClass as String:       kSecClassGenericPassword,
             kSecAttrService as String: legacyService,
             kSecAttrAccount as String: account
         ]
-        SecItemDelete(del as CFDictionary)
+        _ = operations.delete(del as CFDictionary)
     }
 
     // MARK: - Private
@@ -95,9 +121,7 @@ struct KeychainStore {
             kSecReturnData as String:  true,
             kSecMatchLimit as String:  kSecMatchLimitOne
         ]
-        var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data,
+        guard let data = operations.read(query as CFDictionary),
               let bag = try? JSONDecoder().decode([String: String].self, from: data) else {
             return [:]
         }
@@ -113,7 +137,7 @@ struct KeychainStore {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
-        let updateStatus = SecItemUpdate(
+        let updateStatus = operations.update(
             searchQuery as CFDictionary,
             [kSecValueData as String: data] as CFDictionary
         )
@@ -122,7 +146,7 @@ struct KeychainStore {
             var addQuery = searchQuery
             addQuery[kSecValueData as String]      = data
             addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            let addStatus = operations.add(addQuery as CFDictionary)
             guard addStatus == errSecSuccess else {
                 throw KeychainError.unexpectedStatus(addStatus)
             }

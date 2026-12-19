@@ -20,28 +20,28 @@ def handle(req):
     method = req.get("method")
 
     if method == "hello":
-        respond({"v": 1, "ok": True})
+        return {"v": 1, "ok": True}
 
     elif method == "health":
-        respond({"v": 1, "result": {"status": "ok", "reason": None}})
+        return {"v": 1, "result": {"status": "ok", "reason": None}}
 
     elif method == "fetchMessages":
-        respond({"v": 1, "result": {"messages": []}})
+        return {"v": 1, "result": {"messages": []}}
 
     elif method == "fetchConversations":
-        respond({"v": 1, "result": {"conversations": []}})
+        return {"v": 1, "result": {"conversations": []}}
 
     elif method == "fetchContacts":
-        respond({"v": 1, "result": {"contacts": []}})
+        return {"v": 1, "result": {"contacts": []}}
 
     elif method == "sendMessage":
-        respond({"v": 1, "result": {"ok": True}})
+        return {"v": 1, "result": {"ok": True}}
 
     elif method == "markRead":
-        respond({"v": 1, "result": {"ok": True}})
+        return {"v": 1, "result": {"ok": True}}
 
     else:
-        respond({"v": 1, "error": f"unknown method: {method!r}", "code": 1})
+        return {"v": 1, "error": f"unknown method: {method!r}", "code": 1}
 
 
 def main():
@@ -54,7 +54,10 @@ def main():
         except json.JSONDecodeError as exc:
             respond({"v": 1, "error": f"invalid JSON: {exc}", "code": 2})
             continue
-        handle(req)
+        result = handle(req)
+        if "id" in req:
+            result["id"] = req["id"]
+        respond(result)
 
 
 if __name__ == "__main__":

@@ -25,8 +25,8 @@ async def handle_fetch(app: TelegramClient, req: dict) -> dict:
     if mode == "time":
         since = datetime.fromisoformat(req["since"].replace("Z", "+00:00")).replace(tzinfo=None)
 
-    # Per-dialog fetch limit: tighter in time mode since we break on old messages anyway.
-    per_dialog_limit = 50 if since else limit
+    # Bound time-mode history scans even when every message is recent.
+    per_dialog_limit = 1000 if since else limit
 
     conversations = []
 
@@ -41,12 +41,13 @@ async def handle_fetch(app: TelegramClient, req: dict) -> dict:
         messages = []
 
         async for msg in app.iter_messages(dialog.entity, limit=per_dialog_limit):
+            if since:
+                msg_date = msg.date.replace(tzinfo=None) if msg.date.tzinfo else msg.date
+                if msg_date < since:
+                    break
             # msg.message is the plain text; msg.text would add markdown markers.
             if not msg.message:
                 continue
-            msg_date = msg.date.replace(tzinfo=None) if msg.date.tzinfo else msg.date
-            if since and msg_date < since:
-                break
             sender = msg.sender
             sender_name = (
                 getattr(sender, "first_name", None)
@@ -58,7 +59,8 @@ async def handle_fetch(app: TelegramClient, req: dict) -> dict:
                 "id":        str(msg.id),
                 "sender":    sender_name,
                 "text":      msg.message,
-                "timestamp": ts(msg.date)
+                "timestamp": ts(msg.date),
+                "isFromMe":  bool(msg.out)
             })
 
         if not messages:
@@ -109,6 +111,13 @@ async def stdin_lines():
             return
         yield line
 
+
+def respond(req, result):
+    if isinstance(req, dict) and "id" in req:
+        result["id"] = req["id"]
+    print(json.dumps(result), flush=True)
+
+
 async def handle_auth_loop(app: TelegramClient):
     """Serve auth_* actions on a connected-but-unauthorized client, then return."""
     async for raw_line in stdin_lines():
@@ -134,21 +143,21 @@ async def handle_auth_loop(app: TelegramClient):
                 try:
                     await app.sign_in(phone, code, phone_code_hash=phone_code_hash)
                     result = {"success": True}
-                    print(json.dumps(result), flush=True)
+                    respond(req, result)
                     return  # session established — exit auth loop
                 except SessionPasswordNeededError:
                     result = {"success": False, "needs_2fa": True}
             elif action == "auth_check_password":
                 await app.sign_in(password=req["password"])
                 result = {"success": True}
-                print(json.dumps(result), flush=True)
+                respond(req, result)
                 return  # session established — exit auth loop
             else:
                 result = {"success": False, "error": f"unknown auth action: {action}"}
         except Exception as e:
             result = {"success": False, "error": str(e)}
 
-        print(json.dumps(result), flush=True)
+        respond(req, result)
 
 
 async def command_loop(app: TelegramClient):
@@ -157,6 +166,7 @@ async def command_loop(app: TelegramClient):
         line = raw_line.strip()
         if not line:
             continue
+        req = {}
         try:
             req = json.loads(line)
             action = req.get("action")
@@ -171,7 +181,7 @@ async def command_loop(app: TelegramClient):
         except Exception as e:
             result = {"error": str(e)}
 
-        print(json.dumps(result), flush=True)
+        respond(req, result)
 
 
 async def main():

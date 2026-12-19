@@ -14,30 +14,12 @@ import GRDB
 @MainActor
 final class DelegationPipelineTests: XCTestCase {
 
-    nonisolated(unsafe) private var savedKill: Any?
-    nonisolated(unsafe) private var savedAgent: Any?
-
-    override func setUp() {
-        super.setUp()
-        // AppState.evaluateDelegation / fireDelegatedSend read the kill switches from
-        // .standard. Snapshot and clear them so the harness state can't leak in or out.
-        savedKill = UserDefaults.standard.object(forKey: AgentDelegation.killSwitchKey)
-        savedAgent = UserDefaults.standard.object(forKey: "agentDisabled")
-        UserDefaults.standard.removeObject(forKey: AgentDelegation.killSwitchKey)
-        UserDefaults.standard.removeObject(forKey: "agentDisabled")
-    }
-
-    override func tearDown() {
-        UserDefaults.standard.set(savedKill, forKey: AgentDelegation.killSwitchKey)
-        UserDefaults.standard.set(savedAgent, forKey: "agentDisabled")
-        super.tearDown()
-    }
-
     // MARK: - Fixture
 
     private func makeState(_ db: AppDatabase) -> AppState {
         AppState(database: db, llmClient: UnconfiguredLLMClient(),
-                 llmModel: "test", isLLMConfigured: false, basePrompt: "")
+                 llmModel: "test", isLLMConfigured: false, basePrompt: "",
+                 defaults: UserDefaults(suiteName: "DelegationPipelineTests-\(UUID().uuidString)")!)
     }
 
     /// Persists a delegated context + a prior message (known recipient) for conv c1.
@@ -271,9 +253,8 @@ final class DelegationPipelineTests: XCTestCase {
         state.adapters = ["signal": spy]
 
         // Kill switch flipped on after arming, before the timer fires.
-        UserDefaults.standard.set(true, forKey: AgentDelegation.killSwitchKey)
+        state.defaults.set(true, forKey: AgentDelegation.killSwitchKey)
         await state.fireDelegatedSend(actionID: action.id!)
-        UserDefaults.standard.removeObject(forKey: AgentDelegation.killSwitchKey)
 
         XCTAssertTrue(spy.sentMessages.isEmpty, "re-decide before send must abort once the kill switch is on")
         XCTAssertEqual(try repo.fetchAgentAction(id: action.id!)?.statusEnum, .pending,

@@ -17,6 +17,12 @@ final class ChatViewModel: ObservableObject {
 
     private let appState: AppState
     private var currentBrief: Brief?
+    private var turnSources: [UUID: BriefProvenance] = [:]
+    @TaskLocal private static var routedClient: (any LLMClient)?
+
+    private var promptClient: any LLMClient {
+        Self.routedClient ?? appState.llmClient.bindingProvider()
+    }
     // Ordered distinct conversations in the loaded brief; built once per loadBrief().
     private(set) var briefConvs: [(service: String, convId: String, name: String)] = []
 
@@ -43,7 +49,9 @@ final class ChatViewModel: ObservableObject {
     }
 
     func loadBrief(_ brief: Brief) async throws {
+        turnSources.removeAll()
         guard let briefID = brief.id else {
+            currentBrief = nil
             threadItems = []
             briefConvs = []
             return
@@ -64,7 +72,9 @@ final class ChatViewModel: ObservableObject {
         let rawInput = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawInput.isEmpty else { return }
         inputText = ""
-        await submit(rawInput)
+        await Self.$routedClient.withValue(appState.llmClient.bindingProvider()) {
+            await submit(rawInput)
+        }
     }
 
     func askForDetails(service: String,
@@ -72,17 +82,30 @@ final class ChatViewModel: ObservableObject {
                        displayName: String,
                        headline: String) async {
         guard let brief = currentBrief else { return }
-        let title = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let subject = headline.trimmingCharacters(in: .whitespacesAndNewlines)
+        let client = promptClient
+        let target = conversationSource(service: service, id: conversationID)
+        guard allowsPromptSource(target, client: client) else {
+            threadItems.append(.assistantResponse(id: UUID(),
+                text: "Couldn't share this conversation with the current AI provider."))
+            return
+        }
+        let cardSource = briefSource(brief)
+        let canUseCard = allowsPromptSource(cardSource, client: client)
+        let title = canUseCard ? displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            : briefConvs.first { $0.service == service && $0.convId == conversationID }?.name ?? ""
+        let subject = canUseCard ? headline.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         let label = title.isEmpty ? Theme.serviceName(service) : title
-        // Build the question from trusted, app-controlled strings only and bypass
-        // the intent router — external content (headline, displayName) must never
-        // flow through routeIntents where it could be parsed as a routing instruction.
         let question = subject.isEmpty
             ? "Tell me more about \(label)."
             : "Tell me more about \(label): \(subject)"
-        threadItems.append(.userMessage(id: UUID(), text: question))
-        await answerQuestion(brief: brief, rawInput: question, echoUserMessage: false)
+        var sources = target
+        if canUseCard { sources.formUnion(cardSource) }
+        let id = UUID()
+        turnSources[id] = sources
+        threadItems.append(.userMessage(id: id, text: question))
+        await Self.$routedClient.withValue(client) {
+            await answerQuestion(brief: brief, rawInput: question, sources: sources)
+        }
     }
 
     /// The @ picker writes to a person: that happens in the Reply composer, never
@@ -124,7 +147,9 @@ final class ChatViewModel: ObservableObject {
         // Every downstream path used to append this itself; centralising it here
         // means the bubble shows up the instant Send is tapped, and routing/LLM
         // latency only delays the assistant's reply, not the user's own line.
-        threadItems.append(.userMessage(id: UUID(), text: rawInput))
+        let userID = UUID()
+        turnSources[userID] = BriefProvenance()
+        threadItems.append(.userMessage(id: userID, text: rawInput))
 
         // Case 1 — Picker resolution: user typed a number, service name, or
         // contact name to answer an active picker. Matching is case-insensitive
@@ -142,10 +167,10 @@ final class ChatViewModel: ObservableObject {
 
         do {
             let context = interactionContext(for: brief)
-            let routing = try await routeIntents(brief: brief, context: context, rawInput: rawInput)
+            let (routing, sources) = try await routeIntents(brief: brief, context: context, rawInput: rawInput)
             switch routing {
             case .route(let route):
-                if await processIntentActions(route.actions, brief: brief, context: context, originalText: rawInput) {
+                if await processIntentActions(route.actions, brief: brief, context: context, originalText: rawInput, sources: sources) {
                     return
                 }
             case .plainText(let responseText):
@@ -154,7 +179,7 @@ final class ChatViewModel: ObservableObject {
                 }
                 processAssistantResponseText(responseText,
                                              originalRequest: rawInput,
-                                             services: briefServices(for: brief))
+                                             services: briefServices(for: brief), sources: sources)
                 return
             }
         } catch {
@@ -171,22 +196,43 @@ final class ChatViewModel: ObservableObject {
             return
         }
 
-        await answerQuestion(brief: brief, rawInput: rawInput, echoUserMessage: false)
+        await answerQuestion(brief: brief, rawInput: rawInput)
     }
 
     private func routeIntents(brief: Brief,
                               context: ChatInteractionContext,
-                              rawInput: String) async throws -> IntentRoutingResult {
+                              rawInput: String) async throws -> (IntentRoutingResult, BriefProvenance) {
+        let client = promptClient
         let services = briefServices(for: brief)
+        let (summaries, summarySources) = recentEpisodicContext(for: services, limitPerService: 2, client: client)
+        var sources = summarySources
+        let router = context.routerPromptContext
+        let conversations = zip(context.conversations, router.conversations).map { conversation, row in
+            let source = conversationSource(service: conversation.service, id: conversation.convId)
+            guard allowsPromptSource(source, client: client) else { return "Unavailable" }
+            sources.formUnion(source)
+            return row
+        }
+        let cardSource = briefSource(brief)
+        let canUseCards = allowsPromptSource(cardSource, client: client)
+        let cards = canUseCards ? router.cards : router.cards.map { _ in "Unavailable" }
+        if !cards.isEmpty && canUseCards { sources.formUnion(cardSource) }
+        let drafts = zip(context.drafts, router.drafts).map { draft, row in
+            var source = turnSources[draft.id] ?? BriefProvenance(incomplete: true)
+            source.formUnion(conversationSource(service: draft.draft.serviceID, id: draft.draft.conversationID))
+            guard allowsPromptSource(source, client: client) else { return "Unavailable" }
+            sources.formUnion(source)
+            return row
+        }
         let systemPrompt = PromptBuilder.build(
-            mode: .intentRouter(context: context.routerPromptContext),
+            mode: .intentRouter(context: IntentRouterPromptContext(conversations: conversations, cards: cards, drafts: drafts)),
             basePrompt: appState.basePrompt,
             services: services,
-            episodicSummaries: recentEpisodicContext(for: services, limitPerService: 2),
+            episodicSummaries: summaries,
             now: Date()
         )
 
-        let response = try await appState.llmClient.complete(
+        let response = try await client.complete(
             model: appState.llmModel,
             messages: [
                 LLMMessage(role: .system, content: systemPrompt),
@@ -198,9 +244,9 @@ final class ChatViewModel: ObservableObject {
         )
 
         if let route = decodeIntentRoute(from: response.text) {
-            return .route(route)
+            return (.route(route), sources)
         }
-        return .plainText(response.text.trimmingCharacters(in: .whitespacesAndNewlines))
+        return (.plainText(response.text.trimmingCharacters(in: .whitespacesAndNewlines)), sources)
     }
 
     private func decodeIntentRoute(from text: String) -> IntentRoute? {
@@ -220,7 +266,8 @@ final class ChatViewModel: ObservableObject {
     private func processIntentActions(_ actions: [IntentAction],
                                       brief: Brief,
                                       context: ChatInteractionContext,
-                                      originalText: String) async -> Bool {
+                                      originalText: String,
+                                      sources: BriefProvenance) async -> Bool {
         let executableActions = actions.filter { action in
             action.type != .unknown
         }
@@ -233,24 +280,31 @@ final class ChatViewModel: ObservableObject {
             case .draftReply:
                 await processDraftIntent(action, brief: brief, context: context, originalText: originalText)
             case .answer:
-                let question = normalized(action.question) ?? originalText
-                await answerQuestion(brief: brief, rawInput: question, echoUserMessage: false)
+                if allowsPromptSource(sources, client: promptClient), let question = normalized(action.question) {
+                    await answerQuestion(brief: brief, rawInput: question, sources: sources)
+                } else {
+                    await answerQuestion(brief: brief, rawInput: originalText)
+                }
             case .reviseDraft:
-                await reviseDraft(action, brief: brief, context: context, originalText: originalText)
+                await reviseDraft(action, brief: brief, context: context, originalText: originalText, sources: sources)
             case .sendDraftRequest:
                 openComposerForSendRequest(action, context: context)
             case .showSources:
-                showSources(action, context: context)
+                showSources(action, context: context, brief: brief)
             case .listActions, .findWaitingReplies, .summarizeChanges, .extractTasks, .compareConversations:
                 // The Ask panel only answers questions about your messages. It never
                 // approves, queues or sends anything, whatever the user asked for.
-                let question = actionFocusedQuestion(for: action, originalText: originalText)
-                await answerQuestion(brief: brief, rawInput: question, echoUserMessage: false)
+                if allowsPromptSource(sources, client: promptClient) {
+                    let question = actionFocusedQuestion(for: action, originalText: originalText)
+                    await answerQuestion(brief: brief, rawInput: question, sources: sources)
+                } else {
+                    await answerQuestion(brief: brief, rawInput: originalText)
+                }
             case .clarify:
                 let text = normalized(action.question)
                     ?? normalized(action.instruction)
                     ?? "Which conversation or draft do you mean?"
-                threadItems.append(.assistantResponse(id: UUID(), text: text))
+                appendAssistantResponse(text, sources: sources)
             case .unknown:
                 break
             }
@@ -292,7 +346,8 @@ final class ChatViewModel: ObservableObject {
     private func reviseDraft(_ action: IntentAction,
                              brief: Brief,
                              context: ChatInteractionContext,
-                             originalText: String) async {
+                             originalText: String,
+                             sources: BriefProvenance) async {
         guard let draftRef = context.draft(for: action) else {
             if context.drafts.isEmpty {
                 threadItems.append(.assistantResponse(id: UUID(), text: "There are no drafts to revise."))
@@ -307,9 +362,11 @@ final class ChatViewModel: ObservableObject {
         // Use the user's original text as the revision instruction when available.
         // Fall back to action fields only as a hint, capped at 300 chars and stripped
         // of control characters so LLM-generated content can't inject prompt directives.
-        let rawInstruction = normalized(action.instruction)
-            ?? normalized(action.message)
-            ?? normalized(action.question)
+        let client = promptClient
+        let canUseHint = allowsPromptSource(sources, client: client)
+        let rawInstruction = canUseHint
+            ? (normalized(action.instruction) ?? normalized(action.message) ?? normalized(action.question))
+            : nil
         let instruction: String
         if let hint = rawInstruction {
             let sanitized = hint
@@ -321,20 +378,29 @@ final class ChatViewModel: ObservableObject {
         } else {
             instruction = originalText
         }
+        var draftSources = turnSources[draftRef.id] ?? BriefProvenance(incomplete: true)
+        draftSources.formUnion(conversationSource(service: draftRef.draft.serviceID, id: draftRef.draft.conversationID))
+        guard allowsPromptSource(draftSources, client: client) else {
+            threadItems.append(.assistantResponse(id: UUID(),
+                text: "Couldn't share this draft with the current AI provider."))
+            return
+        }
+
         // The privacy setting may have changed since the draft was written.
         if let blocked = readDraftingContext(service: draftRef.draft.serviceID,
-                                             convId: draftRef.draft.conversationID).blocked {
+                                             convId: draftRef.draft.conversationID, client: client).blocked {
             threadItems.append(.assistantResponse(id: UUID(), text: blocked))
             return
         }
         isLoading = true
         defer { isLoading = false }
 
+        let (summaries, summarySources) = recentEpisodicContext(for: [draftRef.draft.serviceID], limitPerService: 3, client: client)
         let systemPrompt = PromptBuilder.build(
             mode: .chat(conversations: ["\(draftRef.draft.serviceID) — \(draftRef.draft.conversationID)"]),
             basePrompt: appState.basePrompt,
             services: [draftRef.draft.serviceID],
-            episodicSummaries: recentEpisodicContext(for: [draftRef.draft.serviceID], limitPerService: 3),
+            episodicSummaries: summaries,
             now: Date()
         )
         let messages = [
@@ -344,7 +410,7 @@ final class ChatViewModel: ObservableObject {
         ]
 
         do {
-            let response = try await appState.llmClient.complete(
+            let response = try await client.complete(
                 model: appState.llmModel,
                 messages: messages,
                 maxTokens: 400,
@@ -354,6 +420,9 @@ final class ChatViewModel: ObservableObject {
                 conversationId: draftRef.draft.conversationID
             )
             let revised = Self.stripDraftPrefix(response.text.trimmingCharacters(in: .whitespacesAndNewlines))
+            if canUseHint { draftSources.formUnion(sources) }
+            draftSources.formUnion(summarySources)
+            turnSources[draftRef.id] = draftSources
             updateDraft(id: draftRef.id, text: revised)
         } catch {
             threadItems.append(.assistantResponse(id: UUID(), text: "Error: \(error.localizedDescription)"))
@@ -381,15 +450,18 @@ final class ChatViewModel: ObservableObject {
         reviewAndSend(draftID: draftRef.id)
     }
 
-    private func showSources(_ action: IntentAction, context: ChatInteractionContext) {
+    private func showSources(_ action: IntentAction, context: ChatInteractionContext, brief: Brief) {
         let sourceMessages: [Message]
         let title: String
+        var provenance = BriefProvenance()
 
         if let card = context.card(for: action) {
+            provenance = briefSource(brief)
             sourceMessages = context.sourceMessages(for: card)
             title = "Here are the source messages for \(card.card.headline):"
         } else if let conversation = context.conversation(for: action) {
             sourceMessages = Array(context.conversationMessages(for: conversation).suffix(6))
+            provenance = conversationSource(service: conversation.service, id: conversation.convId)
             title = "Here are the recent messages from \(conversation.name):"
         } else {
             sourceMessages = Array(context.messages.suffix(6))
@@ -407,7 +479,12 @@ final class ChatViewModel: ObservableObject {
         if sources.isEmpty {
             threadItems.append(.assistantResponse(id: UUID(), text: "I couldn't find source messages for that item."))
         } else {
-            threadItems.append(.assistantResponseWithSources(id: UUID(), text: title, sources: sources))
+            let id = UUID()
+            for source in sources {
+                provenance.formUnion(conversationSource(service: source.service, id: source.conversationID))
+            }
+            turnSources[id] = provenance
+            threadItems.append(.assistantResponseWithSources(id: id, text: title, sources: sources))
         }
     }
 
@@ -445,7 +522,7 @@ final class ChatViewModel: ObservableObject {
                                  convId: conv.convId,
                                  convName: conv.name)
                 if let followUp = request.followUpText {
-                    await answerQuestion(brief: brief, rawInput: followUp, echoUserMessage: false)
+                    await answerQuestion(brief: brief, rawInput: followUp)
                 }
                 return true
             } else if matches.count > 1 {
@@ -453,7 +530,7 @@ final class ChatViewModel: ObservableObject {
                                                        originalRequest: request.messageText,
                                                        options: conversationOptions(from: matches)))
                 if let followUp = request.followUpText {
-                    await answerQuestion(brief: brief, rawInput: followUp, echoUserMessage: false)
+                    await answerQuestion(brief: brief, rawInput: followUp)
                 }
                 return true
             }
@@ -480,22 +557,23 @@ final class ChatViewModel: ObservableObject {
         return false
     }
 
-    private func answerQuestion(brief: Brief, rawInput: String, echoUserMessage: Bool) async {
-        let userMsgID = UUID()
-        if echoUserMessage {
-            threadItems.append(.userMessage(id: userMsgID, text: rawInput))
-        }
+    private func answerQuestion(brief: Brief, rawInput: String, sources: BriefProvenance = BriefProvenance()) async {
         InstrumentationManager.shared.track(event: .followUpQuestionAsked, metadata: ["textLength": rawInput.count])
         isLoading = true
         defer { isLoading = false }
 
         do {
+            let client = promptClient
             let services = briefServices(for: brief)
-            let recent: [(summary: String, createdAt: Date)] = services.flatMap {
-                (try? appState.repository.recentEpisodicSummaries(
-                    service: $0, limit: 2, clientIsCloud: appState.llmClient.isCloud)) ?? []
+            let (recent, summarySources) = recentEpisodicContext(for: services, limitPerService: 2, client: client)
+            var provenance = sources
+            provenance.formUnion(summarySources)
+            let convDescriptors = briefConvs.compactMap { conversation -> String? in
+                let source = conversationSource(service: conversation.service, id: conversation.convId)
+                guard allowsPromptSource(source, client: client) else { return nil }
+                provenance.formUnion(source)
+                return "\(Theme.serviceName(conversation.service)) — \(conversation.name)"
             }
-            let convDescriptors = briefConvs.map { "\(Theme.serviceName($0.service)) — \($0.name)" }
             let systemPrompt = PromptBuilder.build(
                 mode: .chat(conversations: convDescriptors),
                 basePrompt: appState.basePrompt,
@@ -503,12 +581,9 @@ final class ChatViewModel: ObservableObject {
                 episodicSummaries: recent,
                 now: Date()
             )
-            let llmMessages = buildLLMMessages(
-                systemPrompt: systemPrompt,
-                currentMsgID: userMsgID,
-                currentText: rawInput
-            )
-            let response = try await appState.llmClient.complete(
+            let llmMessages = buildLLMMessages(systemPrompt: systemPrompt, currentText: rawInput,
+                                               client: client, sources: &provenance)
+            let response = try await client.complete(
                 model: appState.llmModel,
                 messages: llmMessages,
                 maxTokens: 600,
@@ -519,7 +594,7 @@ final class ChatViewModel: ObservableObject {
 
             processAssistantResponseText(responseText,
                                          originalRequest: rawInput,
-                                         services: services)
+                                         services: services, sources: provenance)
         } catch {
             threadItems.append(.assistantResponse(id: UUID(),
                                                    text: "Error: \(error.localizedDescription)"))
@@ -528,7 +603,8 @@ final class ChatViewModel: ObservableObject {
 
     private func processAssistantResponseText(_ responseText: String,
                                               originalRequest: String,
-                                              services: [String]) {
+                                              services: [String],
+                                              sources: BriefProvenance) {
         if responseText.uppercased().hasPrefix("CHOOSE") {
             threadItems.append(.conversationPicker(id: UUID(),
                                                    originalRequest: originalRequest,
@@ -553,10 +629,13 @@ final class ChatViewModel: ObservableObject {
                                    conversationID: target?.convId ?? "",
                                    senderName: target?.name ?? "",
                                    provenance: "Draft based on this digest context. Nothing has been sent.")
+            var provenance = sources
+            provenance.formUnion(conversationSource(service: draft.serviceID, id: draft.conversationID))
+            turnSources[draft.id] = provenance
             threadItems.append(.replyDraft(id: draft.id, draft: draft))
             appState.recordDraftCreated()
         } else {
-            threadItems.append(.assistantResponse(id: UUID(), text: responseText))
+            appendAssistantResponse(responseText, sources: sources)
         }
     }
 
@@ -612,7 +691,8 @@ final class ChatViewModel: ObservableObject {
         guard let brief = currentBrief else { return }
         guard !quickRepliesLoading.contains(cardID) else { return }
 
-        if let blocked = readDraftingContext(service: service, convId: convId).blocked {
+        let client = promptClient
+        if let blocked = readDraftingContext(service: service, convId: convId, client: client).blocked {
             quickRepliesFailed.insert(cardID)
             threadItems.append(.assistantResponse(id: UUID(), text: blocked))
             return
@@ -656,7 +736,7 @@ final class ChatViewModel: ObservableObject {
         )
 
         do {
-            let response = try await appState.llmClient.complete(
+            let response = try await client.complete(
                 model: appState.llmModel,
                 messages: [
                     LLMMessage(role: .system, content: systemPrompt),
@@ -725,7 +805,8 @@ final class ChatViewModel: ObservableObject {
 
         // Auto-learn the user's voice in this thread: fetch the persistent context
         // and a sample of recent sent messages (same window/filter as quick replies).
-        let (ctx, blocked) = readDraftingContext(service: service, convId: convId)
+        let client = promptClient
+        let (ctx, blocked) = readDraftingContext(service: service, convId: convId, client: client)
         if let blocked {
             threadItems.append(.assistantResponse(id: UUID(), text: blocked))
             return
@@ -735,11 +816,12 @@ final class ChatViewModel: ObservableObject {
         let sentTexts = ReplyVoiceSampler.sampleSentTexts(messages: recentAll, conversationId: convId)
         let styleBlock = ReplyVoiceSampler.styleBlock(sentTexts: sentTexts, tone: ctx?.tone)
 
+        let (summaries, summarySources) = recentEpisodicContext(for: [service], limitPerService: 3, client: client)
         let systemPrompt = PromptBuilder.build(
             mode: .chat(conversations: ["\(Theme.serviceName(service)) — \(convName)"]),
             basePrompt: appState.basePrompt,
             services: [service],
-            episodicSummaries: recentEpisodicContext(for: [service], limitPerService: 3),
+            episodicSummaries: summaries,
             now: Date(),
             conversationContexts: [ctx].compactMap { $0 }
         )
@@ -756,7 +838,7 @@ final class ChatViewModel: ObservableObject {
         ]
 
         do {
-            let response = try await appState.llmClient.complete(
+            let response = try await client.complete(
                 model: appState.llmModel,
                 messages: llmMessages,
                 maxTokens: 400,
@@ -775,6 +857,9 @@ final class ChatViewModel: ObservableObject {
                                         context: ctx
                                    ))
             threadItems.append(.replyDraft(id: draft.id, draft: draft))
+            var sources = conversationSource(service: service, id: convId)
+            sources.formUnion(summarySources)
+            turnSources[draft.id] = sources
             appState.recordDraftCreated()
             InstrumentationManager.shared.track(event: .draftCreated, metadata: ["service": service, "draftLength": draftText.count])
         } catch {
@@ -800,53 +885,92 @@ final class ChatViewModel: ObservableObject {
         return lines.joined(separator: "\n")
     }
 
-    private func buildLLMMessages(systemPrompt: String,
-                                  currentMsgID: UUID,
-                                  currentText: String) -> [LLMMessage] {
-        let briefMessages = threadItems.compactMap { item -> Message? in
-            if case .message(let m) = item { return m } else { return nil }
-        }
-        let briefText = briefMessages.suffix(60)
-            .map { "[\(Theme.serviceName($0.service))] \($0.sender): \($0.text)" }
-            .joined(separator: "\n")
+    private func buildLLMMessages(systemPrompt: String, currentText: String,
+                                  client: any LLMClient, sources: inout BriefProvenance) -> [LLMMessage] {
+        var allowedConversations: [BriefConversationKey: Bool] = [:]
+        let briefText = currentMessages().filter { message in
+            let key = BriefConversationKey(service: message.service, conversationID: message.conversationId)
+            if let allowed = allowedConversations[key] { return allowed }
+            let allowed = allowsPromptSource(conversationSource(service: key.service, id: key.conversationID), client: client)
+            allowedConversations[key] = allowed
+            return allowed
+        }.suffix(60).map { message -> String in
+            sources.formUnion(conversationSource(service: message.service, id: message.conversationId))
+            return "[\(Theme.serviceName(message.service))] \(message.sender): \(message.text)"
+        }.joined(separator: "\n")
 
-        var msgs: [LLMMessage] = [
+        var messages: [LLMMessage] = [
             LLMMessage(role: .system, content: systemPrompt),
             LLMMessage(role: .user, content: briefText.isEmpty ? "(no messages)" : briefText),
             LLMMessage(role: .assistant, content: "Got it. What would you like to know or do?")
         ]
-        // Replay prior chat turns (exclude brief messages and current user message).
         for item in threadItems {
+            let id: UUID
+            let message: LLMMessage
             switch item {
-            case .userMessage(let id, let text) where id != currentMsgID:
-                msgs.append(LLMMessage(role: .user, content: text))
-            case .assistantResponse(_, let text):
-                msgs.append(LLMMessage(role: .assistant, content: text))
-            case .assistantResponseWithSources(_, let text, let sources):
-                let sourceText = sources.map { "\($0.sender): \($0.text)" }.joined(separator: "\n")
-                msgs.append(LLMMessage(role: .assistant, content: "\(text)\n\(sourceText)"))
-            case .replyDraft(_, let draft):
-                msgs.append(LLMMessage(role: .assistant, content: "DRAFT: \(draft.text)"))
+            case .userMessage(let turnID, let text):
+                id = turnID
+                message = LLMMessage(role: .user, content: text)
+            case .assistantResponse(let turnID, let text):
+                id = turnID
+                message = LLMMessage(role: .assistant, content: text)
+            case .assistantResponseWithSources(let turnID, let text, let excerpts):
+                id = turnID
+                let sourceText = excerpts.map { "\($0.sender): \($0.text)" }.joined(separator: "\n")
+                message = LLMMessage(role: .assistant, content: "\(text)\n\(sourceText)")
+            case .replyDraft(let turnID, let draft):
+                id = turnID
+                message = LLMMessage(role: .assistant, content: "DRAFT: \(draft.text)")
             default:
-                break
+                continue
             }
+            let provenance = turnSources[id] ?? BriefProvenance(incomplete: true)
+            guard allowsPromptSource(provenance, client: client) else { continue }
+            sources.formUnion(provenance)
+            messages.append(message)
         }
-        msgs.append(LLMMessage(role: .user, content: currentText))
-        return msgs
+        messages.append(LLMMessage(role: .user, content: currentText))
+        return messages
+    }
+
+    private func conversationSource(service: String, id: String) -> BriefProvenance {
+        guard !service.isEmpty, !id.isEmpty, id != "unknown" else { return BriefProvenance(incomplete: true) }
+        return BriefProvenance(conversations: [BriefConversationKey(service: service, conversationID: id)])
+    }
+
+    private func briefSource(_ brief: Brief) -> BriefProvenance {
+        guard let id = brief.id, let sources = try? appState.repository.fetchBriefProvenance(briefID: id),
+              !sources.conversations.isEmpty else { return BriefProvenance(incomplete: true) }
+        return sources
+    }
+
+    private func allowsPromptSource(_ sources: BriefProvenance, client: any LLMClient) -> Bool {
+        let isCloud = client.isCloud
+        if isCloud && sources.incomplete { return false }
+        do {
+            let contexts = try appState.repository.fetchConversationContexts(for: Array(sources.conversations))
+            return sources.conversations.allSatisfy {
+                !BriefPromptAssembler.isExcludedByPrivacy(context: contexts[$0], clientIsCloud: isCloud)
+            }
+        } catch {
+            return false
+        }
+    }
+
+    private func appendAssistantResponse(_ text: String, sources: BriefProvenance) {
+        let id = UUID()
+        turnSources[id] = sources
+        threadItems.append(.assistantResponse(id: id, text: text))
     }
 
     private func draftContextMessages(briefMessages: [Message],
                                       service: String,
                                       conversationID: String) -> [Message] {
         let convMessages = briefMessages.filter { $0.service == service && $0.conversationId == conversationID }
-        guard !convMessages.isEmpty else {
-            return Array(briefMessages.suffix(30))
-        }
-
         let recentContext = fetchRecentDraftContext(
             service: service,
             conversationID: conversationID,
-            before: convMessages[0].timestamp
+            before: convMessages.first?.timestamp ?? Date()
         )
         return Array((recentContext + convMessages).suffix(30))
     }
@@ -863,23 +987,27 @@ final class ChatViewModel: ObservableObject {
         )) ?? []
     }
 
-    private func recentEpisodicContext(for services: [String], limitPerService: Int) -> [(summary: String, createdAt: Date)] {
+    private func recentEpisodicContext(
+        for services: [String], limitPerService: Int, client: any LLMClient
+    ) -> (summaries: [(summary: String, createdAt: Date)], provenance: BriefProvenance) {
         var merged: [(summary: String, createdAt: Date)] = []
+        var provenance = BriefProvenance()
         var seen = Set<String>()
 
         for service in services {
             // Privacy-filtered: no summary distilled from a Local-only chat reaches a cloud model.
-            let entries = (try? appState.repository.recentEpisodicSummaries(
-                service: service, limit: limitPerService, clientIsCloud: appState.llmClient.isCloud)) ?? []
+            let entries = (try? appState.repository.recentEpisodicSummariesWithProvenance(
+                service: service, limit: limitPerService, clientIsCloud: client.isCloud)) ?? []
             for entry in entries {
                 let key = "\(service)|\(entry.createdAt.timeIntervalSince1970)|\(entry.summary)"
                 if seen.insert(key).inserted {
-                    merged.append(entry)
+                    merged.append((entry.summary, entry.createdAt))
+                    provenance.formUnion(entry.provenance)
                 }
             }
         }
 
-        return merged.sorted { $0.createdAt > $1.createdAt }
+        return (merged.sorted { $0.createdAt > $1.createdAt }, provenance)
     }
 
     private func contextLine(_ message: Message) -> String {
@@ -1164,20 +1292,20 @@ final class ChatViewModel: ObservableObject {
     /// Reads the conversation's privacy setting and says whether drafting is allowed.
     /// Fails closed: when the setting cannot be read nothing is drafted, rather than
     /// treating "unreadable" as "no restriction".
-    private func readDraftingContext(service: String, convId: String) -> (context: ConversationContext?, blocked: String?) {
+    private func readDraftingContext(service: String, convId: String, client: any LLMClient) -> (context: ConversationContext?, blocked: String?) {
         do {
             let ctx = try appState.repository.fetchConversationContext(service: service, conversationId: convId)
-            return (ctx, draftingBlockedMessage(context: ctx))
+            return (ctx, draftingBlockedMessage(context: ctx, client: client))
         } catch {
             return (nil, "Couldn't read this conversation's privacy setting, so nothing was drafted.")
         }
     }
 
-    private func draftingBlockedMessage(context: ConversationContext?) -> String? {
+    private func draftingBlockedMessage(context: ConversationContext?, client: any LLMClient) -> String? {
         switch context?.privacyOverride {
         case "never_draft":
             return "Drafting is disabled for this conversation. Change its privacy setting to draft a reply."
-        case "local_only" where !appState.llmClient.isLocal:
+        case "local_only" where !client.isLocal:
             return "This conversation is local-only, and your current AI provider is cloud. Switch to a local model to draft here."
         default:
             return nil

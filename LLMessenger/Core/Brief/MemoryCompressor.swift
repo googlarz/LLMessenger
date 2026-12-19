@@ -15,6 +15,18 @@ struct MemoryCompressor: Sendable {
         let messages = try repository.fetchMessages(forBriefID: briefID)
         guard !messages.isEmpty else { return }
 
+        let client = self.client.bindingProvider()
+        let clientIsCloud = client.isCloud
+        let keys = Set(messages.map { BriefConversationKey(service: $0.service, conversationID: $0.conversationId) })
+        let contexts = try repository.fetchConversationContexts(for: Array(keys))
+        guard keys.allSatisfy({
+            !BriefPromptAssembler.isExcludedByPrivacy(context: contexts[$0], clientIsCloud: clientIsCloud)
+        }) else {
+            // Let other briefs be compressed while this one waits for a retry.
+            try repository.markCompressionFailed(briefID: briefID)
+            return
+        }
+
         let dateFormatter = DateFormatter()
         dateFormatter.dateFormat = "EEE, d MMM HH:mm"
 
@@ -47,8 +59,17 @@ struct MemoryCompressor: Sendable {
             briefId: brief.id
         )
 
-        var updated = brief
-        updated.episodicSummary = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        try repository.update(brief: updated)
+        let beforeCompression = try repository.fetchBriefProvenance(briefID: briefID)
+        let summary = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        try await repository.database.dbQueue.write { db in
+            var updated = brief
+            updated.episodicSummary = summary
+            try updated.update(db)
+            // Future prompts must also check every source of this summary.
+            try BriefRepository.insertBriefProvenance(
+                BriefProvenance(conversations: keys, incomplete: beforeCompression.conversations.isEmpty),
+                briefID: briefID, db: db
+            )
+        }
     }
 }

@@ -254,12 +254,13 @@ struct ReplyDrafter {
 
     /// Drafts (empty editor) or redrafts (editor has text) a reply.
     func draft(request: ReplyComposerRequest, currentText: String) async throws -> String {
+        let client = appState.llmClient.bindingProvider()
         let service = request.service
         let convId = request.conversationId
         // Fail closed: the gate is checked here, on the context just read from
         // the database, immediately before any text leaves for the model.
         let ctx = try appState.repository.fetchConversationContext(service: service, conversationId: convId)
-        if let reason = Self.privacyBlock(context: ctx, clientIsCloud: appState.llmClient.isCloud) {
+        if let reason = Self.privacyBlock(context: ctx, clientIsCloud: client.isCloud) {
             throw Blocked(reason: reason)
         }
         let recent = (try? appState.repository.fetchRecentContextMessages(
@@ -278,7 +279,7 @@ struct ReplyDrafter {
             services: [service],
             // Summaries from other conversations can carry Local-only text: filtered for cloud clients.
             episodicSummaries: (try? appState.repository.recentEpisodicSummaries(
-                service: service, limit: 3, clientIsCloud: appState.llmClient.isCloud)) ?? [],
+                service: service, limit: 3, clientIsCloud: client.isCloud)) ?? [],
             now: Date(),
             conversationContexts: [ctx].compactMap { $0 }
         )
@@ -289,7 +290,7 @@ struct ReplyDrafter {
             ? "Write my reply to the latest message. Reply with only the message text."
             : "Rewrite this draft so it reads well, keeping my meaning and voice. Reply with only the message text:\n\(trimmed)"
 
-        let response = try await appState.llmClient.complete(
+        let response = try await client.complete(
             model: appState.llmModel,
             messages: [
                 LLMMessage(role: .system, content: systemPrompt),

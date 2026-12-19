@@ -269,17 +269,18 @@ extension AppState {
     /// Reports each settled send exactly once.
     func noteSettledSends(_ rows: [AgentAction]) {
         for row in rows {
-            guard let id = row.id else { continue }
+            guard let id = row.id, trackedSendIDs.contains(id),
+                  row.statusEnum != .scheduled, row.statusEnum != .executing,
+                  let current = try? repository.fetchAgentAction(id: id),
+                  current.status == row.status, current.resolvedAt == row.resolvedAt,
+                  trackedSendIDs.remove(id) != nil else { continue }
+            userStagedSendIDs.remove(id)
             switch row.statusEnum {
             case .done:
-                trackedSendIDs.remove(id)
-                userStagedSendIDs.remove(id)
                 showReceipt(row.isSample
                             ? "This is a sample, so nothing was sent to \(row.conversationName)."
                             : "Sent to \(row.conversationName) · \(Theme.serviceName(row.service))")
             case .failed:
-                trackedSendIDs.remove(id)
-                userStagedSendIDs.remove(id)
                 // The send path's own error text is not observable per action: it goes
                 // into the app-wide `lastError`, and this runs after an asynchronous
                 // refresh, so by now that banner can belong to a poll error, a second
@@ -296,11 +297,8 @@ extension AppState {
                             tone: .problem) { [weak self] in
                     self?.requestedSection = .act
                 }
-            case .scheduled, .executing:
-                continue
-            case .pending, .skipped, .approved:
-                trackedSendIDs.remove(id)
-                userStagedSendIDs.remove(id)
+            case .scheduled, .executing, .pending, .skipped, .approved:
+                break
             }
         }
     }
@@ -318,15 +316,12 @@ extension AppState {
                   adapters[row.service] == nil,
                   !row.isSample,
                   row.kindEnum != .calendarHold else { continue }
-            trackedSendIDs.remove(id)
-            userStagedSendIDs.remove(id)
             let serviceName = Theme.serviceName(row.service)
             let reason = "\(serviceName) isn't connected. Connect it in Settings → Services, then try again."
+            guard (try? repository.failPendingAgentAction(id: id, reason: reason)) == true else { continue }
+            trackedSendIDs.remove(id)
+            userStagedSendIDs.remove(id)
             sendFailureReasons[id] = reason
-            if let payload = row.payloadRecordingFailure(reason) {
-                try? repository.updateAgentActionPayload(id: id, payload: payload)
-            }
-            try? repository.updateAgentActionStatus(id: id, status: .failed, resolvedAt: Date())
             if lastError == "\(serviceName) is not connected." { lastError = nil }
             showReceipt("Couldn't send to \(row.conversationName) · \(serviceName)",
                         actionTitle: "Open Settings",

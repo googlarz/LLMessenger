@@ -7,10 +7,23 @@ import GRDB
 final class LLMGateway: LLMClient, @unchecked Sendable {
     private static let hashKey = SymmetricKey(size: .bits256)
 
-    private struct Configuration {
+    private struct Configuration: Sendable {
         let client: any LLMClient
         let provider: LLMProvider?
         let model: String
+    }
+
+    private struct BoundClient: LLMClient {
+        let gateway: LLMGateway
+        let configuration: Configuration
+
+        var isLocal: Bool { configuration.client.isLocal }
+
+        func complete(model: String, messages: [LLMMessage], maxTokens: Int) async throws -> LLMResponse {
+            try await gateway.complete(
+                model: model, messages: messages, maxTokens: maxTokens, configuration: configuration
+            )
+        }
     }
 
     private struct FittedPrompt {
@@ -54,7 +67,21 @@ final class LLMGateway: LLMClient, @unchecked Sendable {
         messages: [LLMMessage],
         maxTokens: Int
     ) async throws -> LLMResponse {
-        let config = snapshot()
+        try await complete(
+            model: requestedModel, messages: messages, maxTokens: maxTokens, configuration: snapshot()
+        )
+    }
+
+    fileprivate func bindProvider() -> any LLMClient {
+        BoundClient(gateway: self, configuration: snapshot())
+    }
+
+    private func complete(
+        model requestedModel: String,
+        messages: [LLMMessage],
+        maxTokens: Int,
+        configuration config: Configuration
+    ) async throws -> LLMResponse {
         guard !localOnlyMode() || config.client.isLocal else {
             throw LLMError.egressBlocked
         }
@@ -284,5 +311,13 @@ final class LLMGateway: LLMClient, @unchecked Sendable {
         case LLMError.egressBlocked: return "egress_blocked"
         default: return String(describing: type(of: error))
         }
+    }
+}
+
+extension LLMClient {
+    /// Bind prompt assembly and dispatch to the same backend. The gateway still
+    /// evaluates global Local-only mode on every dispatch.
+    func bindingProvider() -> any LLMClient {
+        (self as? LLMGateway)?.bindProvider() ?? self
     }
 }

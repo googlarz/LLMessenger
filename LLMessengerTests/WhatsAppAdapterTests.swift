@@ -391,6 +391,26 @@ final class WhatsAppAdapterTests: XCTestCase {
         }
     }
 
+    func testHealthProbeRejectsMissingColumnInJoinedTable() async throws {
+        let adapter = makeAdapter()
+        try await adapter.start()
+        try await store.write { db in
+            try db.execute(sql: "ALTER TABLE ZWAGROUPMEMBER RENAME COLUMN ZFIRSTNAME TO ZGIVENNAME")
+        }
+
+        let health = await adapter.healthCheck()
+        XCTAssertEqual(health.status, .error)
+        XCTAssertEqual(health.reason, WhatsAppAdapter.formatChangedReason)
+        XCTAssertEqual(adapter.healthStatus, .error)
+
+        do {
+            try await makeAdapter().start()
+            XCTFail("Startup must reject the incompatible schema")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains(WhatsAppAdapter.formatChangedReason))
+        }
+    }
+
     func testBusyStoreIsATemporaryWarningNotFullDiskAccess() async throws {
         try addChat(1, jid: aliceJID, name: "Alice")
         try addMessage(1, chat: 1, stanza: "A1", text: "hi", at: t0)

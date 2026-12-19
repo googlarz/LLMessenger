@@ -208,17 +208,22 @@ actor AgentEngine {
             let latestTimestamp = msgs.map { $0.timestamp.timeIntervalSince1970 }.max() ?? 0
             if let seen = calWatermarks[key], seen >= latestTimestamp { continue }
 
-            let ctx = (try? repository.fetchConversationContext(
-                service: last.service, conversationId: last.conversationId)) ?? nil
+            let client = llmClient.bindingProvider()
+            let ctx: ConversationContext?
+            do {
+                ctx = try repository.fetchConversationContext(service: last.service, conversationId: last.conversationId)
+            } catch {
+                continue
+            }
             if ctx?.privacyOverride == "never_draft" { continue }
-            if ctx?.privacyOverride == "local_only", !llmClient.isLocal { continue }
+            if ctx?.privacyOverride == "local_only", !client.isLocal { continue }
 
             // Advance the watermark only after a SUCCESSFUL detection call. A thrown LLM
             // error must leave the batch unscanned so the next tick retries it instead
             // of permanently skipping these messages.
             let actions: [AgentAction]
             do {
-                actions = try await detectSchedule(messages: msgs, last: last)
+                actions = try await detectSchedule(messages: msgs, last: last, client: client)
             } catch {
                 continue
             }
@@ -231,7 +236,7 @@ actor AgentEngine {
         return produced
     }
 
-    private func detectSchedule(messages: [Message], last: Message) async throws -> [AgentAction] {
+    private func detectSchedule(messages: [Message], last: Message, client: any LLMClient) async throws -> [AgentAction] {
         let recent = messages.suffix(30)
         let transcript = recent.map { "\($0.sender): \($0.text)" }.joined(separator: "\n")
         let conversationName = last.conversationName ?? last.conversationId
@@ -260,7 +265,7 @@ actor AgentEngine {
         ]
 
         // Let a network/LLM error propagate so the caller skips advancing the watermark.
-        let response = try await llmClient.complete(
+        let response = try await client.complete(
             model: llmModel,
             messages: llmMessages,
             maxTokens: 400,
@@ -333,13 +338,18 @@ actor AgentEngine {
     func proposeReply(for reply: OwedReply) async -> AgentAction? {
         // Read-only services (WhatsApp) cannot send: an approvable reply would only fail.
         guard ServiceCapabilities.canSend(service: reply.service) else { return nil }
-        let ctx = (try? repository.fetchConversationContext(
-            service: reply.service, conversationId: reply.conversationId)) ?? nil
+        let client = llmClient.bindingProvider()
+        let ctx: ConversationContext?
+        do {
+            ctx = try repository.fetchConversationContext(service: reply.service, conversationId: reply.conversationId)
+        } catch {
+            return nil
+        }
 
         // Privacy: never_draft → no reply action at all.
         if ctx?.privacyOverride == "never_draft" { return nil }
         // Privacy: local_only → only draft with a local model.
-        if ctx?.privacyOverride == "local_only", !llmClient.isLocal { return nil }
+        if ctx?.privacyOverride == "local_only", !client.isLocal { return nil }
 
         // Sample the user's voice the same way ChatViewModel does.
         let styleSince = Date().addingTimeInterval(-ReplyVoiceSampler.styleWindowDays * 24 * 3600)
@@ -372,7 +382,7 @@ actor AgentEngine {
 
         let response: LLMResponse
         do {
-            response = try await llmClient.complete(
+            response = try await client.complete(
                 model: llmModel,
                 messages: messages,
                 maxTokens: 400,

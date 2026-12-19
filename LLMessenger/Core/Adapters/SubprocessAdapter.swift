@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
     let serviceID: String
@@ -7,11 +8,25 @@ final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
     // if we default to .ok the subprocess never spawns and fetch() throws
     // .notRunning. The other three adapters (iMessage/Signal/Slack) also
     // default to .warning for the same reason.
-    private(set) var healthStatus: AdapterHealthResult.Status = .warning
+    private let lifecycle = OSAllocatedUnfairLock(initialState: Lifecycle())
+    var healthStatus: AdapterHealthResult.Status {
+        lifecycle.withLock { $0.health }
+    }
+
+    private struct Lifecycle {
+        var health: AdapterHealthResult.Status = .warning
+        var generation = 0
+        var stopsInProgress = 0
+    }
+
+    private func setHealth(_ health: AdapterHealthResult.Status) {
+        lifecycle.withLock { $0.health = health }
+    }
 
     private let adapterPath: String
     private let adapterArgs: [String]
     private let config: [String: Any]
+    private let requestTimeout: TimeInterval
 
     private var process: Process?
     private var writeHandle: FileHandle?
@@ -19,7 +34,12 @@ final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
     private var stderrHandle: FileHandle?
 
     private let ioQueue: DispatchQueue
-    private let readBuffer = _IOBuffer()
+    // Process and protocol state are confined to ioQueue.
+    private var readBuffer = Data()
+    private var echoesIDs = false
+    private var abandonedIDs: Set<String> = []
+    private var needsRestart = false
+    private var needsAuth = false
 
     private let iso8601: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -28,11 +48,13 @@ final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
     }()
 
     init(serviceID: String, adapterPath: String,
-         adapterArgs: [String] = [], config: [String: Any]) {
+         adapterArgs: [String] = [], config: [String: Any],
+         requestTimeout: TimeInterval = 30) {
         self.serviceID = serviceID
         self.adapterPath = adapterPath
         self.adapterArgs = adapterArgs
         self.config = config
+        self.requestTimeout = requestTimeout
         self.ioQueue = DispatchQueue(label: "com.llmessenger.adapter.\(serviceID)", qos: .default)
     }
 
@@ -41,18 +63,23 @@ final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
     }
 
     func start() async throws {
+        try await performIO { isCancelled in
+            try self.startProcess(isCancelled: isCancelled)
+        }
+    }
+
+    private func startProcess(isCancelled: () -> Bool) throws {
+        if isCancelled() { throw CancellationError() }
         guard process?.isRunning != true else { return }
         do {
             try launchProcess()
-            try await sendInit()
-            // Flip to .ok so PollEngine.pollOnce stops retrying start() and
-            // moves on to fetch() on subsequent polls.
-            healthStatus = .ok
+            try sendInit(isCancelled: isCancelled)
+            setHealth(needsAuth ? .warning : .ok)
         } catch {
             // Drain stderr before stop() clears the handle, then terminate the process.
             let detail = drainStderr()
-            stop()
-            healthStatus = .error
+            stopProcess()
+            setHealth(.error)
             if !detail.isEmpty {
                 throw AdapterError.initFailed("\(error.localizedDescription)\n\(detail)")
             }
@@ -65,6 +92,8 @@ final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
     /// meaningful error line so tracebacks don't leak secrets into the UI.
     private func drainStderr() -> String {
         guard let handle = stderrHandle else { return "" }
+        var descriptor = pollfd(fd: handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        guard poll(&descriptor, 1, 0) > 0 else { return "" }
         let data = handle.availableData
         guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return "" }
         return sanitizeStderr(text)
@@ -83,19 +112,25 @@ final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
     }
 
     func stop() {
-        // SIGTERM, then wait until the process actually exits and closes its
-        // file handles. Without this wait, a fast respawn (e.g. user clicks
-        // Retry now twice or registerAdapter is called twice) races the old
-        // process for any single-writer resources — the Telegram adapter's
-        // session.session SQLite file is the canonical example, where the
-        // second adapter sees "database is locked" because the first still
-        // holds the descriptor.
+        lifecycle.withLock {
+            $0.generation += 1
+            $0.stopsInProgress += 1
+        }
+        ioQueue.sync {
+            stopProcess()
+            lifecycle.withLock { $0.stopsInProgress -= 1 }
+        }
+    }
+
+    private func stopProcess() {
+        // EOF lets the helper finish cleanup and release its session files before
+        // another helper starts. Retain the signal fallback for unresponsive helpers.
+        try? writeHandle?.close()
         if let p = process {
-            p.terminate()
-            // Give it a graceful 2s, then SIGKILL.
-            let deadline = Date().addingTimeInterval(2.0)
-            while p.isRunning && Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
+            waitBrieflyForExit(p)
+            if p.isRunning {
+                p.terminate()
+                waitBrieflyForExit(p)
             }
             if p.isRunning {
                 kill(p.processIdentifier, SIGKILL)
@@ -106,15 +141,30 @@ final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
         readHandle = nil
         stderrHandle = nil
         process = nil
-        readBuffer.data.removeAll()
-        healthStatus = .warning
+        readBuffer.removeAll()
+        echoesIDs = false
+        abandonedIDs.removeAll()
+        needsRestart = false
+        needsAuth = false
+        setHealth(.warning)
+    }
+
+    private func waitBrieflyForExit(_ process: Process) {
+        let deadline = DispatchTime.now() + 2
+        while process.isRunning && DispatchTime.now() < deadline {
+            Thread.sleep(forTimeInterval: 0.025)
+        }
     }
 
     private func launchProcess() throws {
         // Allow relaunch if the previous process has already exited.
         if let existing = process, existing.isRunning { return }
         process = nil; writeHandle = nil; readHandle = nil; stderrHandle = nil
-        readBuffer.data.removeAll()
+        readBuffer.removeAll()
+        echoesIDs = false
+        abandonedIDs.removeAll()
+        needsRestart = false
+        needsAuth = false
         let p = Process()
         let inPipe = Pipe()
         let outPipe = Pipe()
@@ -126,24 +176,34 @@ final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
         p.standardOutput = outPipe
         p.standardError = errPipe
 
-        p.terminationHandler = { [weak self] _ in
-            self?.healthStatus = .error
+        p.terminationHandler = { [weak self] exited in
+            guard let self else { return }
+            self.ioQueue.async {
+                if self.process === exited { self.setHealth(.error) }
+            }
         }
 
         try p.run()
         process = p
-        writeHandle = inPipe.fileHandleForWriting
+        let input = inPipe.fileHandleForWriting
+        writeHandle = input
         readHandle = outPipe.fileHandleForReading
         // Keep the stderr handle so drainStderr() can read it on start failure.
         stderrHandle = errPipe.fileHandleForReading
+        guard fcntl(input.fileDescriptor, F_SETFL, O_NONBLOCK) != -1,
+              fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            throw AdapterError.processClosed
+        }
     }
 
-    private func sendInit() async throws {
-        let response = try await roundTrip(["action": "init", "config": config])
+    private func sendInit(isCancelled: () -> Bool) throws {
+        let response = try exchange(["action": "init", "config": config],
+                                    timeout: requestTimeout, isCancelled: isCancelled)
         guard response["success"] as? Bool == true else {
             let reason = response["error"] as? String ?? "unknown"
             throw AdapterError.initFailed(reason)
         }
+        needsAuth = response["needs_auth"] as? Bool == true
     }
 
     func fetch(config: FetchConfig) async throws -> AdapterFetchResult {
@@ -182,17 +242,21 @@ final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
             let response = try await roundTrip(["action": "health"])
             let statusStr = response["status"] as? String ?? "error"
             let status = AdapterHealthResult.Status(rawValue: statusStr) ?? .error
-            healthStatus = status
+            setHealth(status)
             return AdapterHealthResult(
                 status: status,
                 reason: response["reason"] as? String,
                 retryAfter: response["retry_after"] as? Int
             )
         } catch {
-            healthStatus = .error
-            return AdapterHealthResult(status: .error,
-                                       reason: error.localizedDescription,
-                                       retryAfter: nil)
+            let status: AdapterHealthResult.Status
+            if case RequestError.signInRequired = error {
+                status = .warning
+            } else {
+                status = .error
+            }
+            setHealth(status)
+            return AdapterHealthResult(status: status, reason: error.localizedDescription, retryAfter: nil)
         }
     }
 
@@ -238,113 +302,190 @@ final class SubprocessAdapter: MessengerAdapter, @unchecked Sendable {
         )
     }
 
-    private func roundTrip(_ request: [String: Any], timeout: TimeInterval = 30) async throws -> [String: Any] {
-        guard process?.isRunning == true,
-              let writeHandle, let readHandle else {
+    private func roundTrip(_ request: [String: Any], timeout: TimeInterval? = nil) async throws -> [String: Any] {
+        let request = IORequest(fields: request)
+        return try await performIO { isCancelled in
+            if isCancelled() { throw CancellationError() }
+            let action = request.fields["action"] as? String
+            let requiresSignIn = action == "fetch" || action == "send" || action == "health"
+            if self.needsRestart && !(self.needsAuth && requiresSignIn) {
+                self.stopProcess()
+                do {
+                    try self.startProcess(isCancelled: isCancelled)
+                } catch {
+                    self.needsRestart = true
+                    throw error
+                }
+            }
+
+            if self.needsAuth && requiresSignIn {
+                throw RequestError.signInRequired(Theme.serviceName(self.serviceID))
+            }
+            let response = try self.exchange(request.fields, timeout: timeout ?? self.requestTimeout,
+                                             isCancelled: isCancelled)
+            if self.needsAuth, action == "auth_sign_in" || action == "auth_check_password",
+               response["success"] as? Bool == true {
+                self.needsAuth = false
+                self.setHealth(.ok)
+            }
+            return response
+        }
+    }
+
+    private struct IORequest: @unchecked Sendable {
+        // A JSON request assembled by the adapter and read only by ioQueue.
+        let fields: [String: Any]
+    }
+
+    private func performIO<T>(_ operation: @escaping @Sendable (() -> Bool) throws -> T) async throws -> T {
+        let generation = lifecycle.withLock { $0.generation }
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                ioQueue.async {
+                    continuation.resume(with: Result {
+                        try operation {
+                            cancelled.withLock { $0 } || self.lifecycle.withLock {
+                                $0.generation != generation || $0.stopsInProgress > 0
+                            }
+                        }
+                    })
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
+    }
+
+    private func exchange(_ request: [String: Any], timeout: TimeInterval,
+                          isCancelled: () -> Bool) throws -> [String: Any] {
+        if isCancelled() { throw CancellationError() }
+        guard process?.isRunning == true, let writeHandle, let readHandle else {
             throw AdapterError.notRunning
         }
 
-        // Capture as a local ref so the closure doesn't need to retain self.
-        let readBuffer = self.readBuffer
-        var encodedRequest = try JSONSerialization.data(withJSONObject: request)
-        encodedRequest.append(UInt8(ascii: "\n"))
-        let requestData = encodedRequest
+        let id = UUID().uuidString
+        let action = request["action"] as? String
+        var request = request
+        request["id"] = id
+        var data = try JSONSerialization.data(withJSONObject: request)
+        data.append(UInt8(ascii: "\n"))
 
-        // Shared state hoisted so both the operation and onCancel closures can reference it.
-        final class RoundTripState: @unchecked Sendable {
-            let sem = DispatchSemaphore(value: 0)
-            var cancelled = false
-            var result: Result<[String: Any], Error>?
+        let deadline = DispatchTime.now() + timeout
+        try writeRequest(data, to: writeHandle.fileDescriptor, action: action,
+                         deadline: deadline, isCancelled: isCancelled)
+
+        while true {
+            if isCancelled() {
+                try abandon(id: id, action: action, cause: CancellationError())
+            }
+            if DispatchTime.now() >= deadline {
+                try abandon(id: id, action: action, cause: AdapterError.timeout)
+            }
+
+            if let newline = readBuffer.firstIndex(of: UInt8(ascii: "\n")) {
+                let line = readBuffer[..<newline]
+                readBuffer.removeSubrange(...newline)
+                guard let response = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+                    throw AdapterError.invalidResponse
+                }
+                if let suppliedID = response["id"] {
+                    guard let responseID = suppliedID as? String else { continue }
+                    if responseID != id {
+                        abandonedIDs.remove(responseID)
+                        continue
+                    }
+                    echoesIDs = true
+                } else {
+                    // A legacy reply is unambiguous only if no prior reply is outstanding.
+                    if !abandonedIDs.isEmpty {
+                        needsRestart = true
+                        if action == "send" { throw RequestError.deliveryUnknown }
+                        throw AdapterError.invalidResponse
+                    }
+                    if action != "init" { echoesIDs = false }
+                }
+                return response
+            }
+
+            guard try waitForIO(readHandle.fileDescriptor, events: Int16(POLLIN), until: deadline) else {
+                continue
+            }
+            let chunk = readHandle.availableData
+            guard !chunk.isEmpty else { throw AdapterError.processClosed }
+            readBuffer.append(chunk)
         }
-        let state = RoundTripState()
+    }
 
-        // withTaskCancellationHandler wraps withCheckedThrowingContinuation so that
-        // if the calling Task is cancelled while ioQueue.async is blocked on the
-        // semaphore, onCancel signals the semaphore and allows the continuation to
-        // resume with CancellationError instead of leaking indefinitely.
-        return try await withTaskCancellationHandler(
-            operation: {
-                try await withCheckedThrowingContinuation { continuation in
-                    ioQueue.async {
-                        // Abort early if already cancelled before we even started.
-                        guard !state.cancelled else {
-                            continuation.resume(throwing: CancellationError())
-                            return
-                        }
+    private func writeRequest(_ data: Data, to fd: Int32, action: String?,
+                              deadline: DispatchTime, isCancelled: () -> Bool) throws {
+        var offset = 0
+        do {
+            try data.withUnsafeBytes { bytes in
+                guard let address = bytes.baseAddress else { return }
+                while offset < bytes.count {
+                    if isCancelled() { throw CancellationError() }
+                    if DispatchTime.now() >= deadline { throw AdapterError.timeout }
 
-                        do {
-                            // Modern throwing API: a dead pipe surfaces as a Swift error
-                            // (NSCocoaErrorDomain / EPIPE) instead of an uncatchable NSException.
-                            // The legacy writeData(_:) raises an ObjC exception that crashes Swift.
-                            try writeHandle.write(contentsOf: requestData)
-                        } catch {
-                            continuation.resume(throwing: AdapterError.processClosed)
-                            return
-                        }
-
-                        // Slice one newline-terminated line from the shared buffer.
-                        // Bytes after the newline are left in place for the next call.
-                        let consumeLine: @Sendable () -> Bool = {
-                            guard let nlIdx = readBuffer.data.firstIndex(of: UInt8(ascii: "\n")) else { return false }
-                            let line = readBuffer.data[..<nlIdx]
-                            readBuffer.data = Data(readBuffer.data[readBuffer.data.index(after: nlIdx)...])
-                            if let response = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
-                                state.result = .success(response)
-                            } else {
-                                state.result = .failure(AdapterError.invalidResponse)
-                            }
-                            return true
-                        }
-
-                        // A previous call may have left a complete line in the buffer.
-                        if consumeLine() {
-                            state.sem.signal()
-                        } else {
-                            readHandle.readabilityHandler = { handle in
-                                let chunk = handle.availableData
-                                if chunk.isEmpty {
-                                    state.result = .failure(AdapterError.processClosed)
-                                    handle.readabilityHandler = nil
-                                    state.sem.signal()
-                                    return
-                                }
-                                readBuffer.data.append(chunk)
-                                if consumeLine() {
-                                    handle.readabilityHandler = nil
-                                    state.sem.signal()
-                                }
-                            }
-                        }
-
-                        if state.sem.wait(timeout: .now() + timeout) == .timedOut {
-                            readHandle.readabilityHandler = nil
-                            continuation.resume(throwing: AdapterError.timeout)
-                        } else if state.cancelled {
-                            readHandle.readabilityHandler = nil
-                            continuation.resume(throwing: CancellationError())
-                        } else {
-                            switch state.result ?? .failure(AdapterError.processClosed) {
-                            case .success(let r): continuation.resume(returning: r)
-                            case .failure(let e): continuation.resume(throwing: e)
-                            }
-                        }
+                    let written = Darwin.write(fd, address + offset, bytes.count - offset)
+                    if written > 0 {
+                        offset += written
+                    } else if written == -1 && errno == EAGAIN {
+                        _ = try waitForIO(fd, events: Int16(POLLOUT), until: deadline)
+                    } else if written != -1 || errno != EINTR {
+                        throw AdapterError.processClosed
                     }
                 }
-            },
-            onCancel: {
-                // Signal the semaphore so ioQueue.async unblocks and resumes the
-                // continuation with CancellationError. Called from an arbitrary thread;
-                // RoundTripState is @unchecked Sendable — the semaphore provides the
-                // necessary happens-before relationship.
-                state.cancelled = true
-                state.sem.signal()
             }
-        )
+        } catch {
+            // A partial line must never be followed by a new request on this pipe.
+            if offset > 0 {
+                needsRestart = true
+                if action == "send" { throw RequestError.deliveryUnknown }
+            }
+            throw error
+        }
+    }
+
+    private func waitForIO(_ fd: Int32, events: Int16, until deadline: DispatchTime) throws -> Bool {
+        let now = DispatchTime.now()
+        guard now < deadline else { return false }
+        // Poll briefly so cancellation and stop() can interrupt reads and writes.
+        let remaining = deadline.uptimeNanoseconds - now.uptimeNanoseconds
+        let milliseconds = Int32(min(25, remaining / 1_000_000 + 1))
+        var descriptor = pollfd(fd: fd, events: events, revents: 0)
+        let ready = poll(&descriptor, 1, milliseconds)
+        if ready == 0 || (ready < 0 && errno == EINTR) { return false }
+        guard ready > 0, descriptor.revents & (events | Int16(POLLHUP)) != 0 else {
+            throw AdapterError.processClosed
+        }
+        return true
+    }
+
+    private func abandon(id: String, action: String?, cause: Error) throws -> Never {
+        if echoesIDs {
+            abandonedIDs.insert(id)
+        } else {
+            needsRestart = true
+        }
+        if action == "send" { throw RequestError.deliveryUnknown }
+        throw cause
+    }
+
+    private enum RequestError: LocalizedError {
+        case deliveryUnknown
+        case signInRequired(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .deliveryUnknown:
+                return "Couldn't confirm delivery. Check the conversation before sending again."
+            case .signInRequired(let service):
+                return "\(service) needs sign-in. Open Settings → Services → \(service)."
+            }
+        }
     }
 }
-
-// readabilityHandler fires on a private serial queue — safe without external locking.
-private final class _IOBuffer: @unchecked Sendable { var data = Data() }
 
 private struct FetchPayload: Decodable {
     let conversations: [AdapterConversation]

@@ -107,7 +107,127 @@ final class DraftPrivacySummaryTests: XCTestCase {
         XCTAssertEqual(cloud.calls.count, 0)
     }
 
+    func testReplyDraftKeepsProviderUsedForPrivacyCheck() async throws {
+        let db = try AppDatabase(inMemory: true)
+        let local = LocalMockLLMClient()
+        let cloud = MockLLMClient()
+        let switchingClient = SwitchingLocalClient(client: local)
+        let gateway = LLMGateway(database: db, client: switchingClient, provider: .ollama,
+                                 model: "test", localOnlyMode: { false })
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "DraftPrivacySummaryTests-\(UUID())"))
+        let state = AppState(database: db, llmClient: gateway, llmModel: "test",
+                             basePrompt: "", defaults: defaults)
+        try setPrivacy(state, "secret", "local_only")
+        state.openReplyComposer(service: "signal", conversationId: "secret", conversationName: "Alice")
+        let request = try XCTUnwrap(state.replyComposer)
+        switchingClient.onLocalityCheck = { [weak gateway] in
+            gateway?.update(client: cloud, provider: .openai, model: "test")
+        }
+
+        _ = try await ReplyDrafter(appState: state).draft(request: request, currentText: "PRIVATE-DRAFT")
+        XCTAssertTrue(cloud.calls.isEmpty)
+        XCTAssertEqual(local.calls.count, 1)
+    }
+
+    func testAgentReplyWithUnreadablePrivacyMakesNoLLMCall() async throws {
+        let cloud = MockLLMClient()
+        let state = try makeState(llm: cloud)
+        try await state.database.dbQueue.write { try $0.execute(sql: "DROP TABLE conversationContexts") }
+        let engine = AgentEngine(db: state.database, llmClient: cloud, llmModel: "test",
+                                 repository: state.repository, rulesProvider: { [] })
+        let owed = OwedReply(service: "signal", conversationId: "secret", conversationName: "Alice",
+                             triggerMessageId: "m1", triggerText: "PRIVATE-TRIGGER", triggeredAt: Date(),
+                             reason: "needs reply", priorityRank: 1)
+        _ = await engine.proposeReply(for: owed)
+        XCTAssertTrue(cloud.calls.isEmpty)
+    }
+
+    func testCloudAskAfterProviderSwitchWithholdsPrivateHistory() async throws {
+        let db = try AppDatabase(inMemory: true)
+        let local = LocalMockLLMClient()
+        local.response = LLMResponse(text: "PRIVATE-PRIOR-ANSWER", inputTokens: 1, outputTokens: 1)
+        let cloud = MockLLMClient()
+        let gateway = LLMGateway(database: db, client: local, provider: .ollama,
+                                 model: "test", localOnlyMode: { false })
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "DraftPrivacySummaryTests-\(UUID())"))
+        let state = AppState(database: db, llmClient: gateway, llmModel: "test",
+                             basePrompt: "", defaults: defaults)
+        try setPrivacy(state, "secret", "local_only")
+        let briefID = try seedBrief(state, summary: "PRIVATE-SUMMARY", age: 0, sources: ["secret", "ordinary"])
+        try await db.dbQueue.write { db in
+            for (id, name, text) in [("secret", "PRIVATE-NAME", "PRIVATE-TRANSCRIPT"),
+                                     ("ordinary", "Alice", "ORDINARY-TRANSCRIPT")] {
+                var message = Message(briefId: briefID, service: "signal", conversationId: id,
+                                      conversationName: name, messageId: id, sender: name,
+                                      text: text, timestamp: Date(), isSent: false)
+                try message.insert(db)
+            }
+        }
+        let chat = ChatViewModel(appState: state)
+        try await chat.loadBrief(try XCTUnwrap(state.repository.fetchBrief(id: briefID)))
+        await chat.askForDetails(service: "signal", conversationID: "secret",
+                                 displayName: "PRIVATE-NAME", headline: "PRIVATE-HEADLINE")
+        XCTAssertTrue(allText(local.calls).contains("PRIVATE-TRANSCRIPT"))
+        let draft = ReplyDraft(id: UUID(), text: "PRIVATE-DRAFT", serviceID: "signal",
+                               conversationID: "secret", senderName: "PRIVATE-NAME")
+        chat.threadItems.append(.replyDraft(id: draft.id, draft: draft))
+        chat.threadItems.append(.assistantResponseWithSources(
+            id: UUID(), text: "PRIVATE-SOURCE-TITLE",
+            sources: [ThreadSource(service: "signal", conversationID: "secret", sender: "Alice",
+                                   text: "PRIVATE-SOURCE", timestamp: Date())]))
+
+        gateway.update(client: cloud, provider: .openai, model: "test")
+        chat.inputText = "What changed?"
+        await chat.send()
+        await chat.askForDetails(service: "signal", conversationID: "ordinary",
+                                 displayName: "Alice", headline: "Update")
+
+        let prompt = allText(cloud.calls)
+        XCTAssertTrue(prompt.contains("ORDINARY-TRANSCRIPT"))
+        XCTAssertFalse(prompt.contains("PRIVATE-"), prompt)
+    }
+
     // MARK: Ask panel
+
+    func testCloudAskReplaysAnswerUsingAllowedEpisodicSummary() async throws {
+        let prompt = try await followUpPrompt(summarySourcePrivacy: nil)
+        XCTAssertTrue(prompt.contains { $0.role == .assistant && $0.content == "The first answer." })
+    }
+
+    func testCloudAskWithholdsAnswerWhenEpisodicSummarySourceBecomesLocalOnly() async throws {
+        let prompt = try await followUpPrompt(summarySourcePrivacy: "local_only")
+        XCTAssertFalse(prompt.contains { $0.role == .assistant && $0.content == "The first answer." })
+        XCTAssertFalse(prompt.contains { $0.content.contains("SUMMARY-ORDINARY") })
+    }
+
+    private func followUpPrompt(summarySourcePrivacy: String?) async throws -> [LLMMessage] {
+        let cloud = TwoStageMockLLMClient(first: "The first answer.", second: #"{"actions":[]}"#)
+        let state = try makeState(llm: cloud)
+        try seedWorld(state)
+        let briefID = try seedBrief(state, summary: "SUMMARY-CURRENT-BRIEF-UNKNOWN", age: 0, sources: nil)
+        let chat = ChatViewModel(appState: state)
+        try await chat.loadBrief(try XCTUnwrap(state.repository.fetchBrief(id: briefID)))
+
+        chat.inputText = "What did Alice say?"
+        await chat.send()
+        XCTAssertEqual(cloud.calls.count, 1)
+        XCTAssertTrue(allText(cloud.calls).contains("SUMMARY-ORDINARY"))
+        XCTAssertTrue(chat.threadItems.contains {
+            if case .assistantResponse(_, let text) = $0 { return text == "The first answer." }
+            return false
+        })
+
+        if let summarySourcePrivacy {
+            try setPrivacy(state, "c2", summarySourcePrivacy)
+        }
+        // The empty route sends the follow-up through the chat answer path.
+        chat.inputText = "Can you explain that?"
+        await chat.send()
+        XCTAssertEqual(cloud.calls.count, 3)
+        let prompt = try XCTUnwrap(cloud.calls.last?.messages)
+        XCTAssertTrue(prompt.contains { $0.role == .user && $0.content == "What did Alice say?" })
+        return prompt
+    }
 
     func testAskPanelPromptsHaveNoLocalOnlyDerivedSummariesForACloudClient() async throws {
         let cloud = MockLLMClient()
@@ -166,5 +286,22 @@ final class DraftPrivacySummaryTests: XCTestCase {
 
         XCTAssertEqual(cloud.calls.count, 0)
         XCTAssertTrue(chat.quickRepliesFailed.contains("card"))
+    }
+}
+
+
+private final class SwitchingLocalClient: LLMClient, @unchecked Sendable {
+    let client: LocalMockLLMClient
+    var onLocalityCheck: (() -> Void)?
+
+    init(client: LocalMockLLMClient) { self.client = client }
+
+    var isLocal: Bool {
+        onLocalityCheck?()
+        return true
+    }
+
+    func complete(model: String, messages: [LLMMessage], maxTokens: Int) async throws -> LLMResponse {
+        try await client.complete(model: model, messages: messages, maxTokens: maxTokens)
     }
 }

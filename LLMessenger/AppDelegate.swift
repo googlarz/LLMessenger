@@ -789,18 +789,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        if serviceID == "telegram" {
-            // Clean up SQLite rollback journals left by a previously crashed
-            // adapter process. The adapter opens session.session and sees the
-            // .session-journal file as "another writer mid-transaction",
-            // failing with "database is locked" even when no process holds it.
-            let sessionDir = NSHomeDirectory() + "/.config/llmessenger/data/telegram"
-            let leftovers = ["session.session-journal", "session.session-wal", "session.session-shm"]
-            for f in leftovers {
-                try? FileManager.default.removeItem(atPath: "\(sessionDir)/\(f)")
-            }
-        }
-
         do {
             try await engine.pollNow(serviceID: serviceID)
             state.lastError = nil

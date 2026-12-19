@@ -7,6 +7,7 @@ final class MockAdapter: MessengerAdapter, @unchecked Sendable {
     var healthStatus: AdapterHealthResult.Status = .ok
 
     var fetchCallCount = 0
+    var lastFetchConfig: FetchConfig?
     var fetchResult: AdapterFetchResult = AdapterFetchResult(conversations: [
         AdapterConversation(
             id: "c1", name: "Test Chat", type: .dm,
@@ -23,6 +24,7 @@ final class MockAdapter: MessengerAdapter, @unchecked Sendable {
 
     func fetch(config: FetchConfig) async throws -> AdapterFetchResult {
         fetchCallCount += 1
+        lastFetchConfig = config
         if let error = fetchError { throw error }
         return fetchResult
     }
@@ -81,6 +83,69 @@ final class MockAdapter: MessengerAdapter, @unchecked Sendable {
         }
         XCTAssertEqual(health?.status, "error")
         XCTAssertEqual(engine.failureCounts["mock"], 1)
+    }
+
+    func testFetchFailuresPreserveWatermarkUntilRecovery() async throws {
+        let db = try AppDatabase(inMemory: true)
+        let mock = MockAdapter()
+        let engine = PollEngine(database: db)
+        engine.register(adapter: mock, config: ServiceConfig.default(for: "mock"))
+        let lastSuccess = Date().addingTimeInterval(-3600)
+        try await db.dbQueue.write { db in
+            try ServiceHealth(service: "mock", status: "ok", lastCheck: lastSuccess,
+                              lastError: nil, retryAfter: nil).insert(db)
+        }
+        let storedWatermark = try await db.dbQueue.read { db in
+            try ServiceHealth.fetchOne(db, key: "mock")?.lastCheck
+        }
+
+        mock.fetchError = AdapterError.notRunning
+        for _ in 0..<2 {
+            do {
+                try await engine.pollNow(serviceID: "mock")
+                XCTFail("Expected fetch to fail")
+            } catch {
+                let health = try await db.dbQueue.read { db in
+                    try ServiceHealth.fetchOne(db, key: "mock")
+                }
+                XCTAssertEqual(health?.status, "error")
+                XCTAssertEqual(health?.lastCheck, storedWatermark)
+            }
+        }
+
+        mock.fetchError = nil
+        try await engine.pollNow(serviceID: "mock")
+        guard case .byTime(let since) = mock.lastFetchConfig?.mode else {
+            return XCTFail("Expected a time-based recovery fetch")
+        }
+        XCTAssertEqual(since, storedWatermark)
+    }
+
+    func testFirstFetchFailureKeepsFirstRunWindow() async throws {
+        let db = try AppDatabase(inMemory: true)
+        let mock = MockAdapter()
+        let engine = PollEngine(database: db)
+        engine.register(adapter: mock, config: ServiceConfig.default(for: "mock"))
+        mock.fetchError = AdapterError.notRunning
+
+        do {
+            try await engine.pollNow(serviceID: "mock")
+            XCTFail("Expected fetch to fail")
+        } catch {
+            let health = try await db.dbQueue.read { db in
+                try ServiceHealth.fetchOne(db, key: "mock")
+            }
+            XCTAssertEqual(health?.status, "error")
+            XCTAssertNil(health?.lastCheck)
+        }
+
+        mock.fetchError = nil
+        let recoveryStarted = Date()
+        try await engine.pollNow(serviceID: "mock")
+        guard case .byTime(let since) = mock.lastFetchConfig?.mode else {
+            return XCTFail("Expected a time-based recovery fetch")
+        }
+        XCTAssertEqual(recoveryStarted.timeIntervalSince(since), 48 * 3600, accuracy: 5)
     }
 
     // MARK: - Disabled service skipping

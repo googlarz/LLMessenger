@@ -45,6 +45,33 @@ final class MemoryCompressorTests: XCTestCase {
         XCTAssertEqual(mock.calls.count, 1)
     }
 
+    func testCloudCompressionSkipsBriefContainingLocalOnlyMessages() async throws {
+        let db = try AppDatabase(inMemory: true)
+        let briefId = try await db.dbQueue.write { db in
+            var brief = Brief(createdAt: Date(), status: "ready", services: #"["signal"]"#,
+                              openingSummary: nil, notificationText: "n", episodicSummary: nil)
+            try brief.insert(db)
+            let id = try XCTUnwrap(brief.id)
+            var message = Message(briefId: id, service: "signal", conversationId: "secret",
+                                  messageId: "m1", sender: "Alice", text: "PRIVATE-MESSAGE",
+                                  timestamp: Date(), isSent: false)
+            try message.insert(db)
+            return id
+        }
+        let repo = BriefRepository(database: db)
+        var context = ConversationContext(service: "signal", conversationId: "secret", label: "",
+                                          priorityHint: "auto", updatedAt: Date())
+        context.privacyOverride = "local_only"
+        try repo.upsertConversationContext(context)
+        let cloud = MockLLMClient()
+        let compressor = MemoryCompressor(client: cloud, model: "test", basePrompt: "")
+
+        try await compressor.compress(briefID: briefId, repository: repo)
+
+        XCTAssertTrue(cloud.calls.isEmpty)
+        XCTAssertNil(try repo.fetchBrief(id: briefId)?.episodicSummary)
+    }
+
     func testCompressSkipsBriefWithExistingSummary() async throws {
         let db = try AppDatabase(inMemory: true)
         let briefId = try await db.dbQueue.write { db in

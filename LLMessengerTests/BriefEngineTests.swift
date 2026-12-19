@@ -472,6 +472,45 @@ final class BriefEngineTests: XCTestCase {
         XCTAssertEqual(stillUnattached.count, 2)
     }
 
+    func testCloudBriefsWithholdLocalOnlyEpisodicSummary() async throws {
+        for automatic in [true, false] {
+            let db = try setupDB()
+            try insertUnattachedMessages(db, count: 1)
+            let repo = BriefRepository(database: db)
+            var context = ConversationContext(service: "telegram", conversationId: "secret", label: "",
+                                              priorityHint: "auto", updatedAt: Date())
+            context.privacyOverride = "local_only"
+            try repo.upsertConversationContext(context)
+            try await db.dbQueue.write { db in
+                for (conversation, summary) in [("secret", "PRIVATE-EPISODIC"), ("c1", "ORDINARY-EPISODIC")] {
+                    var brief = Brief(createdAt: Date().addingTimeInterval(-3600), status: "ready",
+                                      services: #"["telegram"]"#, openingSummary: nil,
+                                      notificationText: "n", episodicSummary: summary)
+                    try brief.insert(db)
+                    try BriefRepository.insertBriefProvenance(
+                        BriefProvenance(conversations: [
+                            BriefConversationKey(service: "telegram", conversationID: conversation)
+                        ]),
+                        briefID: try XCTUnwrap(brief.id), db: db
+                    )
+                }
+            }
+
+            let cloud = MockLLMClient()
+            cloud.response = LLMResponse(text: validBriefJSON, inputTokens: 1, outputTokens: 1)
+            let engine = BriefEngine(database: db, client: cloud, model: "test", basePrompt: "")
+            if automatic {
+                _ = try await engine.processNewMessages()
+            } else {
+                _ = try await engine.summarizeLast(hours: 2, adapters: [:])
+            }
+
+            let prompt = cloud.calls.flatMap(\.messages).map(\.content).joined(separator: "\n")
+            XCTAssertTrue(prompt.contains("ORDINARY-EPISODIC"), "automatic: \(automatic)")
+            XCTAssertFalse(prompt.contains("PRIVATE-EPISODIC"), "automatic: \(automatic)")
+        }
+    }
+
     func testCompressesPreviousBriefBeforeCreatingNewOne() async throws {
         let db = try setupDB()
         let prevId = try await db.dbQueue.write { db in
