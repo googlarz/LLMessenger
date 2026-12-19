@@ -35,16 +35,11 @@ final class SettingsSnapshotTests: XCTestCase {
 
     // MARK: - Renderer (same approach as DesignSnapshotTests)
 
-    private var outputDir: URL {
-        let tag = ProcessInfo.processInfo.environment["SNAPSHOT_TAG"] ?? "current"
-        let testsDir = URL(fileURLWithPath: String(#filePath)).deletingLastPathComponent()
-        return testsDir.deletingLastPathComponent()
-            .appendingPathComponent("docs/design/snapshots/\(tag)", isDirectory: true)
-    }
-
     private func render<V: View>(_ view: V, size: NSSize, name: String,
                                  appearance: NSAppearance.Name = .darkAqua) throws {
+        let previousReduceMotion = Theme.forceReduceMotion
         Theme.forceReduceMotion = true
+        defer { Theme.forceReduceMotion = previousReduceMotion }
         let framed = view.frame(width: size.width, height: size.height).background(Theme.bg)
         let hosting = NSHostingView(rootView: framed)
         hosting.frame = NSRect(origin: .zero, size: size)
@@ -63,13 +58,7 @@ final class SettingsSnapshotTests: XCTestCase {
             return XCTFail("Could not create bitmap rep for \(name)")
         }
         hosting.cacheDisplay(in: hosting.bounds, to: rep)
-        guard let png = rep.representation(using: .png, properties: [:]) else {
-            return XCTFail("PNG encode failed for \(name)")
-        }
-        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
-        let url = outputDir.appendingPathComponent("\(name).png")
-        try png.write(to: url)
-        print("SNAPSHOT WROTE: \(url.path)")
+        try SnapshotArtifacts.shared.write(rep, expectedSize: size, name: name)
     }
 
     /// Light and dark of the same view.

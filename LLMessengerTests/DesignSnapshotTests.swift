@@ -1,13 +1,6 @@
 // LLMessengerTests/DesignSnapshotTests.swift
 //
-// Offscreen UI snapshot harness. Renders the main surfaces with golden fixture
-// data into PNGs under docs/design/snapshots/<tag>/ so design changes can be
-// reviewed (and regression-checked) without launching the app or exposing real
-// message content.
-//
-// Run:  TEST_RUNNER_SNAPSHOT_TAG=before xcodebuild test \
-//         -scheme LLMessenger -only-testing:LLMessengerTests/DesignSnapshotTests
-// Tag defaults to "current".
+// Offscreen design fixtures. See docs/design/DESIGN.md for recording.
 
 import XCTest
 import SwiftUI
@@ -16,6 +9,17 @@ import AppKit
 
 @MainActor
 final class DesignSnapshotTests: XCTestCase {
+
+    private let suiteName = "DesignSnapshotTests-\(UUID().uuidString)"
+    private var defaults: UserDefaults!
+
+    override func setUp() async throws {
+        defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    }
+
+    override func tearDown() async throws {
+        defaults.removePersistentDomain(forName: suiteName)
+    }
 
     // MARK: - Fixture
 
@@ -130,11 +134,11 @@ final class DesignSnapshotTests: XCTestCase {
             llmClient: UnconfiguredLLMClient(),
             llmModel: "fixture",
             isLLMConfigured: true,
-            basePrompt: ""
+            basePrompt: "", defaults: defaults
         )
 
         let cal = Calendar.current
-        let now = Date()
+        let now = SnapshotClock.anchor
         func at(_ hour: Int, _ minute: Int, daysAgo: Int = 0) -> Date {
             let day = cal.date(byAdding: .day, value: -daysAgo, to: now)!
             return cal.date(bySettingHour: hour, minute: minute, second: 0, of: day)!
@@ -158,7 +162,7 @@ final class DesignSnapshotTests: XCTestCase {
         ]
         state.selectedBriefID = 1
         state.serviceHealth = ["imessage": .ok, "signal": .ok, "telegram": .ok, "slack": .ok, "whatsapp": .ok]
-        state.nextPollDate = now.addingTimeInterval(23 * 60 + 14)
+        state.nextPollDate = Date().addingTimeInterval(23 * 60 + 14)
 
         // v2.0 Owed Replies fixture — people waiting on you, ranked by who matters.
         func ago(_ days: Int) -> Date { cal.date(byAdding: .day, value: -days, to: now)! }
@@ -232,16 +236,11 @@ final class DesignSnapshotTests: XCTestCase {
 
     // MARK: - Renderer
 
-    private var outputDir: URL {
-        let tag = ProcessInfo.processInfo.environment["SNAPSHOT_TAG"] ?? "current"
-        let testsDir = URL(fileURLWithPath: String(#filePath)).deletingLastPathComponent()
-        return testsDir.deletingLastPathComponent()
-            .appendingPathComponent("docs/design/snapshots/\(tag)", isDirectory: true)
-    }
-
     private func render<V: View>(_ view: V, size: NSSize, name: String,
                                  appearance: NSAppearance.Name = .darkAqua) throws {
+        let previousReduceMotion = Theme.forceReduceMotion
         Theme.forceReduceMotion = true
+        defer { Theme.forceReduceMotion = previousReduceMotion }
         let hosting = NSHostingView(rootView: view)
         hosting.frame = NSRect(origin: .zero, size: size)
 
@@ -262,22 +261,61 @@ final class DesignSnapshotTests: XCTestCase {
             return XCTFail("Could not create bitmap rep for \(name)")
         }
         hosting.cacheDisplay(in: hosting.bounds, to: rep)
-        guard let png = rep.representation(using: .png, properties: [:]) else {
-            return XCTFail("PNG encode failed for \(name)")
-        }
-
-        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
-        let url = outputDir.appendingPathComponent("\(name).png")
-        try png.write(to: url)
-        print("SNAPSHOT WROTE: \(url.path)")
+        try SnapshotArtifacts.shared.write(rep, expectedSize: size, name: name)
     }
 
     // MARK: - Tests
+
+    func testSnapshotRecordingRequiresExplicitOptIn() {
+        let temporaryDirectory = FileManager.default.temporaryDirectory
+        let normal = SnapshotArtifacts(environment: ["SNAPSHOT_TAG": "current"],
+                                       temporaryDirectory: temporaryDirectory)
+        XCTAssertEqual(normal.directory.deletingLastPathComponent().path, temporaryDirectory.path)
+        let recording = SnapshotArtifacts(environment: ["LLMESSENGER_RECORD_SNAPSHOTS": "1"],
+                                          temporaryDirectory: temporaryDirectory)
+        XCTAssertTrue(recording.directory.path.hasSuffix("/docs/design/snapshots/current"))
+    }
+
+    func testSnapshotRejectsWrongSizeBlankImageAndDuplicateName() throws {
+        let output = SnapshotArtifacts(environment: [:], temporaryDirectory: FileManager.default.temporaryDirectory)
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 16,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let pointSize = NSSize(width: 2, height: 2)
+        func image() throws -> NSBitmapImageRep {
+            let rep = NSBitmapImageRep(cgImage: try XCTUnwrap(context.makeImage()))
+            rep.size = pointSize
+            return rep
+        }
+        context.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        let blank = try image()
+        XCTAssertThrowsError(try output.write(blank, expectedSize: NSSize(width: 4, height: 4), name: "fixture")) {
+            XCTAssertEqual($0 as? SnapshotArtifacts.ValidationError,
+                           .wrongSize("fixture", expected: NSSize(width: 4, height: 4), actual: pointSize))
+        }
+        XCTAssertThrowsError(try output.write(blank, expectedSize: pointSize, name: "fixture")) {
+            XCTAssertEqual($0 as? SnapshotArtifacts.ValidationError, .blank("fixture"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.directory.path))
+
+        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        context.fill(CGRect(x: 3, y: 3, width: 1, height: 1))
+        let colored = try image()
+        defer { try? FileManager.default.removeItem(at: output.directory) }
+        try output.write(colored, expectedSize: pointSize, name: "fixture")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: output.directory.path), ["fixture.png"])
+        XCTAssertThrowsError(try output.write(colored, expectedSize: pointSize, name: "fixture")) {
+            XCTAssertEqual($0 as? SnapshotArtifacts.ValidationError, .duplicateName("fixture"))
+        }
+    }
 
     func testSnapshotMainWindow() throws {
         let state = try makeFixtureState()
         let chat = state.makeChatViewModel()
         let view = ContentView()
+            .defaultAppStorage(defaults)
             .environmentObject(state)
             .environmentObject(chat)
             .frame(width: 1180, height: 780)
@@ -290,6 +328,7 @@ final class DesignSnapshotTests: XCTestCase {
         let chat = state.makeChatViewModel()
         let size = NSSize(width: 1040, height: 700)
         let view = ContentView()
+            .defaultAppStorage(defaults)
             .environmentObject(state)
             .environmentObject(chat)
             .frame(width: size.width, height: size.height)
@@ -302,6 +341,7 @@ final class DesignSnapshotTests: XCTestCase {
         let chat = state.makeChatViewModel()
         let size = NSSize(width: 860, height: 520)
         let view = ContentView()
+            .defaultAppStorage(defaults)
             .environmentObject(state)
             .environmentObject(chat)
             .frame(width: size.width, height: size.height)
@@ -312,11 +352,11 @@ final class DesignSnapshotTests: XCTestCase {
     /// Digests section: rail + archive (middle column) + selected digest (detail
     /// column) — the three-column layout from the navigation rebuild.
     func testSnapshotDigestsSection() throws {
-        UserDefaults.standard.set(AppSection.digests.rawValue, forKey: "selectedSection")
-        defer { UserDefaults.standard.removeObject(forKey: "selectedSection") }
+        defaults.set(AppSection.digests.rawValue, forKey: "selectedSection")
         let state = try makeFixtureState()
         let chat = state.makeChatViewModel()
         let view = ContentView()
+            .defaultAppStorage(defaults)
             .environmentObject(state)
             .environmentObject(chat)
             .frame(width: 1180, height: 780)
@@ -327,12 +367,12 @@ final class DesignSnapshotTests: XCTestCase {
     /// DoD gate: no clipping at 860x520, including the three-column Digests layout
     /// where the sidebar rail should auto-collapse to leave archive + detail.
     func testSnapshotCompactDigests() throws {
-        UserDefaults.standard.set(AppSection.digests.rawValue, forKey: "selectedSection")
-        defer { UserDefaults.standard.removeObject(forKey: "selectedSection") }
+        defaults.set(AppSection.digests.rawValue, forKey: "selectedSection")
         let state = try makeFixtureState()
         let chat = state.makeChatViewModel()
         let size = NSSize(width: 860, height: 520)
         let view = ContentView()
+            .defaultAppStorage(defaults)
             .environmentObject(state)
             .environmentObject(chat)
             .frame(width: size.width, height: size.height)
@@ -355,12 +395,11 @@ final class DesignSnapshotTests: XCTestCase {
     /// the real read path (fetchAllBriefs → JSON decode → needs-reply join),
     /// exactly what a first-time user sees after "Explore the demo desk".
     func testSnapshotDemoMode() async throws {
-        defer { UserDefaults.standard.removeObject(forKey: DemoSeeder.demoFlagKey) }
         let db = try AppDatabase(inMemory: true)
-        try DemoSeeder.seed(into: db, now: SnapshotClock.anchor)
+        try DemoSeeder.seed(into: db, defaults: defaults, now: SnapshotClock.anchor)
 
         let state = AppState(database: db, llmClient: UnconfiguredLLMClient(),
-                             llmModel: "demo", isLLMConfigured: false, basePrompt: "")
+                             llmModel: "demo", isLLMConfigured: false, basePrompt: "", defaults: defaults)
         await state.refreshBriefs().value
         state.selectedBriefID = try BriefRepository(database: db).latestBriefID()
         state.serviceHealth = [:]
@@ -373,10 +412,10 @@ final class DesignSnapshotTests: XCTestCase {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         try await Task.sleep(nanoseconds: 300_000_000)
-        print("DEMO act items: \(state.attentionProjection.actItems.count), tasks: \(state.attentionProjection.tasks.count), owed: \(state.owedReplies.count), actions: \(state.agentActions.count)")
 
         let chat = state.makeChatViewModel()
         let main = ContentView()
+            .defaultAppStorage(defaults)
             .environmentObject(state)
             .environmentObject(chat)
             .frame(width: 1180, height: 780)
@@ -397,6 +436,7 @@ final class DesignSnapshotTests: XCTestCase {
         state.briefs = []
         let chat = state.makeChatViewModel()
         let view = ContentView()
+            .defaultAppStorage(defaults)
             .environmentObject(state)
             .environmentObject(chat)
             .frame(width: 1180, height: 780)
@@ -510,9 +550,8 @@ final class DesignSnapshotTests: XCTestCase {
     /// Source-grounding proof for README: rendered from DemoSeeder data, showing
     /// validated source messages without touching the user's real message stores.
     func testSnapshotSources() throws {
-        defer { UserDefaults.standard.removeObject(forKey: DemoSeeder.demoFlagKey) }
         let db = try AppDatabase(inMemory: true)
-        try DemoSeeder.seed(into: db, now: SnapshotClock.anchor)
+        try DemoSeeder.seed(into: db, defaults: defaults, now: SnapshotClock.anchor)
         let repo = BriefRepository(database: db)
         let briefID = try XCTUnwrap(repo.latestBriefID())
         let brief = try XCTUnwrap(repo.fetchBrief(id: briefID))
@@ -545,11 +584,73 @@ final class DesignSnapshotTests: XCTestCase {
         let state = try makeFixtureState()
         let chat = state.makeChatViewModel()
         let view = ContentView()
+            .defaultAppStorage(defaults)
             .environmentObject(state)
             .environmentObject(chat)
             .frame(width: 1180, height: 780)
             .background(Theme.bg)
         try render(view, size: NSSize(width: 1180, height: 780),
                    name: "light-mode", appearance: .aqua)
+    }
+}
+
+/// Shared by the snapshot suites so a duplicate name cannot overwrite another
+/// suite's image. The recording directory may already contain committed images.
+@MainActor
+final class SnapshotArtifacts {
+    static let shared = SnapshotArtifacts(
+        environment: ProcessInfo.processInfo.environment,
+        temporaryDirectory: FileManager.default.temporaryDirectory
+    )
+
+    let directory: URL
+    private var writtenNames: Set<String> = []
+
+    init(environment: [String: String], temporaryDirectory: URL) {
+        if environment["LLMESSENGER_RECORD_SNAPSHOTS"] == "1" {
+            let tag = environment["SNAPSHOT_TAG"] ?? "current"
+            directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .deletingLastPathComponent().appendingPathComponent("docs/design/snapshots/\(tag)")
+        } else {
+            directory = temporaryDirectory.appendingPathComponent("LLMessengerSnapshots-\(UUID().uuidString)")
+        }
+    }
+
+    enum ValidationError: Error, Equatable {
+        case wrongSize(String, expected: NSSize, actual: NSSize)
+        case blank(String)
+        case duplicateName(String)
+        case encodingFailed(String)
+    }
+
+    func write(_ image: NSBitmapImageRep, expectedSize: NSSize, name: String) throws {
+        guard image.size == expectedSize else {
+            throw ValidationError.wrongSize(name, expected: expectedSize, actual: image.size)
+        }
+        guard !writtenNames.contains(name) else { throw ValidationError.duplicateName(name) }
+        guard let bitmap = image.cgImage, Self.hasDistinctPixels(bitmap) else {
+            throw ValidationError.blank(name)
+        }
+        guard let png = image.representation(using: .png, properties: [:]) else {
+            throw ValidationError.encodingFailed(name)
+        }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try png.write(to: directory.appendingPathComponent("\(name).png"))
+        writtenNames.insert(name)
+    }
+
+    private static func hasDistinctPixels(_ bitmap: CGImage) -> Bool {
+        // Normalize to premultiplied RGBA. Invisible RGB values and row padding
+        // cannot turn a visually blank image into a pass.
+        guard let context = CGContext(data: nil, width: bitmap.width, height: bitmap.height,
+                                      bitsPerComponent: 8, bytesPerRow: bitmap.width * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = context.data else { return false }
+        context.setBlendMode(.copy)
+        context.draw(bitmap, in: CGRect(x: 0, y: 0, width: bitmap.width, height: bitmap.height))
+        let pixels = data.assumingMemoryBound(to: UInt32.self)
+        let first = pixels[0]
+        return (1..<(bitmap.width * bitmap.height)).contains { pixels[$0] != first }
     }
 }

@@ -11,18 +11,21 @@ struct ServiceSettingsTab: View {
     private let onBuild7DaySummaries: (() async -> Void)?
     private let onSyncContacts: (() async -> Void)?
     private let onRetryService: ((String) async -> Void)?
+    private let onTelegramSignIn: ((String, String) async throws -> SubprocessAdapter?)?
     private let hostFacts: ServiceHostFacts
 
     init(model: ServiceSettingsModel,
          hostFacts: ServiceHostFacts = .live,
          onBuild7DaySummaries: (() async -> Void)? = nil,
          onSyncContacts: (() async -> Void)? = nil,
-         onRetryService: ((String) async -> Void)? = nil) {
+         onRetryService: ((String) async -> Void)? = nil,
+         onTelegramSignIn: ((String, String) async throws -> SubprocessAdapter?)? = nil) {
         self.model = model
         self.hostFacts = hostFacts
         self.onBuild7DaySummaries = onBuild7DaySummaries
         self.onSyncContacts = onSyncContacts
         self.onRetryService = onRetryService
+        self.onTelegramSignIn = onTelegramSignIn
     }
 
     var body: some View {
@@ -38,7 +41,8 @@ struct ServiceSettingsTab: View {
                             telegramApiHash: $model.credentials.telegramApiHash,
                             health: model.healthByService[cfg.service],
                             hostFacts: hostFacts,
-                            onRetry: onRetryService
+                            onRetry: onRetryService,
+                            onTelegramSignIn: onTelegramSignIn
                         )
                         Rule()
                     }
@@ -179,6 +183,9 @@ struct ServiceCard: View {
     var hostFacts: ServiceHostFacts = .live
     var onRetry: ((String) async -> Void)? = nil
 
+    var onTelegramSignIn: ((String, String) async throws -> SubprocessAdapter?)? = nil
+
+    @State private var isPreparingTelegramSignIn = false
     @State private var showingTelegramSignIn = false
     @State private var telegramSignInAdapter: SubprocessAdapter? = nil
     @State private var telegramSignInError: String? = nil
@@ -192,7 +199,8 @@ struct ServiceCard: View {
          telegramApiHash: Binding<String>,
          health: ServiceHealth?,
          hostFacts: ServiceHostFacts = .live,
-         onRetry: ((String) async -> Void)? = nil) {
+         onRetry: ((String) async -> Void)? = nil,
+         onTelegramSignIn: ((String, String) async throws -> SubprocessAdapter?)? = nil) {
         _config = config
         _signalAccount = signalAccount
         _telegramApiId = telegramApiId
@@ -200,6 +208,7 @@ struct ServiceCard: View {
         self.health = health
         self.hostFacts = hostFacts
         self.onRetry = onRetry
+        self.onTelegramSignIn = onTelegramSignIn
         _slackWorkspaceCount = State(initialValue: hostFacts.slackWorkspaceCount())
     }
 
@@ -258,10 +267,25 @@ struct ServiceCard: View {
                 case .broken(let r):   brokenBody(reason: r)
                 case .working:         workingBody
                 }
+                if let error = telegramSignInError {
+                    Text(error).font(Theme.sans(11)).foregroundStyle(Theme.signal)
+                }
             }
         }
         .padding(.vertical, 14)
         .animation(.easeInOut(duration: 0.15), value: config.enabled)
+        .sheet(isPresented: $showingTelegramSignIn, onDismiss: {
+            telegramSignInAdapter?.finishTelegramSignIn()
+            telegramSignInAdapter = nil
+        }) {
+            if let adapter = telegramSignInAdapter {
+                TelegramSignInView(adapter: adapter) {
+                    if config.enabled {
+                        Task { await onRetry?("telegram") }
+                    }
+                }
+            }
+        }
     }
 
     /// A 2pt margin rule down the left edge — the galley-proof redline. Only a
@@ -435,21 +459,6 @@ struct ServiceCard: View {
                             .disabled(telegramApiId.isEmpty || telegramApiHash.isEmpty)
                         retryButton
                     }
-                }
-                if let err = telegramSignInError {
-                    Text(err).font(Theme.sans(11)).foregroundStyle(Theme.signal)
-                }
-            }
-            .sheet(isPresented: $showingTelegramSignIn, onDismiss: {
-                telegramSignInAdapter?.stop()
-                telegramSignInAdapter = nil
-            }) {
-                if let adapter = telegramSignInAdapter {
-                    TelegramSignInView(adapter: adapter) {
-                        NotificationCenter.default.post(name: .serviceConfigDidChange, object: nil)
-                    }
-                } else {
-                    ProgressView("Starting adapter…").padding(40)
                 }
             }
         case "slack":
@@ -702,18 +711,6 @@ struct ServiceCard: View {
                     }
                 }
             }
-            .sheet(isPresented: $showingTelegramSignIn, onDismiss: {
-                telegramSignInAdapter?.stop()
-                telegramSignInAdapter = nil
-            }) {
-                if let adapter = telegramSignInAdapter {
-                    TelegramSignInView(adapter: adapter) {
-                        NotificationCenter.default.post(name: .serviceConfigDidChange, object: nil)
-                    }
-                } else {
-                    ProgressView("Starting adapter…").padding(40)
-                }
-            }
         case "slack":
             Button("Add a workspace") {
                 showingSlackWorkspaces = true
@@ -831,27 +828,18 @@ struct ServiceCard: View {
     }
 
     private func startTelegramSignIn() {
+        guard !isPreparingTelegramSignIn, telegramSignInAdapter == nil else { return }
+        isPreparingTelegramSignIn = true
         telegramSignInError = nil
-        // Resolve adapter binary path (mirrors AppDelegate.telegramAdapterPath).
-        var binaryPath: String? = Bundle.main.path(forResource: "telegram-adapter", ofType: nil)
-        let communityPath = NSHomeDirectory() + "/.config/llmessenger/adapters/telegram/telegram-adapter"
-        if binaryPath == nil && FileManager.default.fileExists(atPath: communityPath) {
-            binaryPath = communityPath
-        }
-        guard let path = binaryPath else {
-            telegramSignInError = "Telegram adapter binary not found."
-            return
-        }
-        let sessionPath = NSHomeDirectory() + "/.config/llmessenger/data/telegram/session"
-        let adapterConfig: [String: Any] = [
-            "api_id":       telegramApiId,
-            "api_hash":     telegramApiHash,
-            "session_path": sessionPath
-        ]
-        let adapter = SubprocessAdapter(serviceID: "telegram-auth", adapterPath: path, config: adapterConfig)
+        let apiId = telegramApiId
+        let apiHash = telegramApiHash
         Task { @MainActor in
+            defer { isPreparingTelegramSignIn = false }
             do {
-                try await adapter.start()
+                guard let adapter = try await onTelegramSignIn?(apiId, apiHash) else {
+                    telegramSignInError = "Telegram adapter is unavailable."
+                    return
+                }
                 telegramSignInAdapter = adapter
                 showingTelegramSignIn = true
             } catch {

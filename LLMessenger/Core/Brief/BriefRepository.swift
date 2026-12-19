@@ -438,11 +438,11 @@ struct BriefRepository: Sendable {
         }
     }
 
-    func markAsSent(messageID: String, service: String) throws {
+    func markAsSent(messageID: String, service: String, conversationID: String) throws {
         try database.dbQueue.write { db in
             try db.execute(
-                sql: "UPDATE messages SET isSent = 1 WHERE service = ? AND messageId = ?",
-                arguments: [service, messageID]
+                sql: "UPDATE messages SET isSent = 1 WHERE service = ? AND conversationId = ? AND messageId = ?",
+                arguments: [service, conversationID, messageID]
             )
         }
     }
@@ -554,48 +554,39 @@ struct BriefRepository: Sendable {
         }
     }
 
-    // INSERT OR IGNORE for each message; returns only the newly inserted ones.
-    // Used by summarizeLast to persist adapter-fetched messages so chat works.
+    // Returns the inserted messages and any matching rows still unattached to a brief.
     @discardableResult
     func storeMessages(from result: AdapterFetchResult, service: String) throws -> [Message] {
-        // Collect all incoming message IDs up front.
-        let incomingIDs = result.conversations.flatMap { $0.messages.map(\.id) }
-        guard !incomingIDs.isEmpty else { return [] }
-
-        // Single bulk read: fetch existing rows for this service matching the incoming IDs.
-        // This replaces the per-message fetchOne inside the write transaction (N+1 → 1 read).
-        // For large batches (>500 IDs) SQLite's bound-parameter limit requires chunking.
-        let existingMessages: [Message]
-        if incomingIDs.count <= 500 {
-            let placeholders = incomingIDs.map { _ in "?" }.joined(separator: ",")
-            existingMessages = try database.dbQueue.read { db in
-                let sql = "SELECT * FROM messages WHERE service = ? AND messageId IN (\(placeholders))"
-                let args = StatementArguments([service] + incomingIDs)
-                return try Message.fetchAll(db, sql: sql, arguments: args)
+        let incoming = result.conversations.flatMap { conversation in
+            conversation.messages.map {
+                Message.Identity(service: service, conversationId: conversation.id, messageId: $0.id)
             }
-        } else {
-            var all: [Message] = []
-            for batchStart in stride(from: 0, to: incomingIDs.count, by: 500) {
-                let batch = Array(incomingIDs[batchStart..<min(batchStart + 500, incomingIDs.count)])
-                let placeholders = batch.map { _ in "?" }.joined(separator: ",")
-                let sql = "SELECT * FROM messages WHERE service = ? AND messageId IN (\(placeholders))"
-                let args = StatementArguments([service] + batch)
-                let fetched = try database.dbQueue.read { db in
-                    try Message.fetchAll(db, sql: sql, arguments: args)
-                }
-                all.append(contentsOf: fetched)
-            }
-            existingMessages = all
         }
-        // Map messageId → existing record for O(1) lookup in the write loop.
-        let existingByID = Dictionary(existingMessages.map { ($0.messageId, $0) }, uniquingKeysWith: { a, _ in a })
+        guard !incoming.isEmpty else { return [] }
+        return try database.dbQueue.write { db in
+            // Fetch existing rows in bounded batches inside the insert transaction.
+            // Each pair uses two parameters, plus one for the shared service.
+            var existingByIdentity: [Message.Identity: Message] = [:]
+            for start in stride(from: 0, to: incoming.count, by: 400) {
+                let batch = incoming[start..<min(start + 400, incoming.count)]
+                let values = Array(repeating: "(?, ?)", count: batch.count).joined(separator: ",")
+                let arguments = batch.flatMap { [$0.conversationId, $0.messageId] } + [service]
+                let existing = try Message.fetchAll(db, sql: """
+                    WITH incoming(conversationId, messageId) AS (VALUES \(values))
+                    SELECT m.* FROM incoming
+                    JOIN messages m ON m.service = ?
+                        AND m.conversationId = incoming.conversationId AND m.messageId = incoming.messageId
+                    """, arguments: StatementArguments(arguments))
+                for message in existing {
+                    existingByIdentity[message.identity] = message
+                }
+            }
 
-        var stored: [Message] = []
-        try database.dbQueue.write { db in
+            var stored: [Message] = []
             for conv in result.conversations {
                 for msg in conv.messages {
-                    if let existing = existingByID[msg.id] {
-                        // Already in DB — include it if unattached, same as before.
+                    let identity = Message.Identity(service: service, conversationId: conv.id, messageId: msg.id)
+                    if let existing = existingByIdentity[identity] {
                         if existing.briefId == nil {
                             stored.append(existing)
                         }
@@ -618,8 +609,8 @@ struct BriefRepository: Sendable {
                     }
                 }
             }
+            return stored
         }
-        return stored
     }
 
     /// Returns stored messages for a given service within [since, now], regardless of brief attachment.

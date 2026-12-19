@@ -16,25 +16,18 @@ final class OnboardingSnapshotTests: XCTestCase {
     override func setUp() async throws {
         suiteName = "com.llmessenger.onboarding-snapshots.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suiteName)
-        UserDefaults.standard.removeObject(forKey: DemoSeeder.demoFlagKey)
     }
 
     override func tearDown() async throws {
         defaults.removePersistentDomain(forName: suiteName)
-        UserDefaults.standard.removeObject(forKey: DemoSeeder.demoFlagKey)
     }
 
     // MARK: Renderer
 
-    private var outputDir: URL {
-        let tag = ProcessInfo.processInfo.environment["SNAPSHOT_TAG"] ?? "current"
-        let testsDir = URL(fileURLWithPath: String(#filePath)).deletingLastPathComponent()
-        return testsDir.deletingLastPathComponent()
-            .appendingPathComponent("docs/design/snapshots/\(tag)", isDirectory: true)
-    }
-
     private func render<V: View>(_ view: V, size: NSSize, name: String, light: Bool = false) throws {
+        let previousReduceMotion = Theme.forceReduceMotion
         Theme.forceReduceMotion = true
+        defer { Theme.forceReduceMotion = previousReduceMotion }
         let appearance = NSAppearance(named: light ? .aqua : .darkAqua)
         let hosting = NSHostingView(rootView: view.frame(width: size.width, height: size.height).background(Theme.bg))
         hosting.frame = NSRect(origin: .zero, size: size)
@@ -49,13 +42,7 @@ final class OnboardingSnapshotTests: XCTestCase {
             return XCTFail("No bitmap rep for \(name)")
         }
         hosting.cacheDisplay(in: hosting.bounds, to: rep)
-        guard let png = rep.representation(using: .png, properties: [:]) else {
-            return XCTFail("PNG encode failed for \(name)")
-        }
-        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
-        let file = outputDir.appendingPathComponent("\(name)\(light ? "-light" : "").png")
-        try png.write(to: file)
-        print("SNAPSHOT WROTE: \(file.path)")
+        try SnapshotArtifacts.shared.write(rep, expectedSize: size, name: name + (light ? "-light" : ""))
     }
 
     private func screen(_ model: OnboardingModel, name: String, lightToo: Bool = false) throws {
@@ -67,6 +54,7 @@ final class OnboardingSnapshotTests: XCTestCase {
         let db = try AppDatabase(inMemory: true)
         let settings = SettingsRepository(keychainStore: KeychainStore(service: "test.\(suiteName)"),
                                           database: db, userDefaults: defaults)
+        probes.now = SnapshotClock.fixed
         let model = OnboardingModel(database: db, environment: probes.environment, startAt: startAt,
                                     defaults: defaults, settings: settings)
         return (model, db)
@@ -130,7 +118,7 @@ final class OnboardingSnapshotTests: XCTestCase {
         let db = try AppDatabase(inMemory: true)
         func state(_ configure: (AppState) -> Void = { _ in }) async -> AppState {
             let s = AppState(database: db, llmClient: UnconfiguredLLMClient(), llmModel: "x",
-                             isLLMConfigured: true, basePrompt: "")
+                             isLLMConfigured: true, basePrompt: "", defaults: defaults)
             configure(s)
             return s
         }
@@ -171,13 +159,13 @@ final class OnboardingSnapshotTests: XCTestCase {
 
         // Ready: the digest exists and was created after the build started.
         let seedDB = try AppDatabase(inMemory: true)
-        try DemoSeeder.seed(into: seedDB, activateDemoMode: false, now: SnapshotClock.anchor)
+        try DemoSeeder.seed(into: seedDB, activateDemoMode: false, defaults: defaults, now: SnapshotClock.anchor)
         let readyState = AppState(database: seedDB, llmClient: UnconfiguredLLMClient(), llmModel: "x",
-                                  isLLMConfigured: true, basePrompt: "")
+                                  isLLMConfigured: true, basePrompt: "", defaults: defaults)
         await readyState.refreshBriefs().value
         let past = Probes(); past.apple = true; past.fda = true
-        past.now = SnapshotClock.anchor.addingTimeInterval(-7200)
         let done = try await finishModel(past, appState: readyState)
+        past.now = SnapshotClock.anchor.addingTimeInterval(-7200)
         done.startBuilding()
         past.now = SnapshotClock.anchor
         done.tick()
@@ -193,9 +181,9 @@ final class OnboardingSnapshotTests: XCTestCase {
 
     func testMainWindowWithSampleDataRibbon() async throws {
         let db = try AppDatabase(inMemory: true)
-        try DemoSeeder.seed(into: db, now: SnapshotClock.anchor)
+        try DemoSeeder.seed(into: db, defaults: defaults, now: SnapshotClock.anchor)
         let state = AppState(database: db, llmClient: UnconfiguredLLMClient(), llmModel: "demo",
-                             isLLMConfigured: false, basePrompt: "")
+                             isLLMConfigured: false, basePrompt: "", defaults: defaults)
         await state.refreshBriefs().value
         state.selectedBriefID = try BriefRepository(database: db).latestBriefID()
         // refreshBriefs() returns before the owed-reply / action / task reloads it
@@ -206,7 +194,7 @@ final class OnboardingSnapshotTests: XCTestCase {
         }
         try await Task.sleep(nanoseconds: 300_000_000)
         let chat = state.makeChatViewModel()
-        let view = ContentView().environmentObject(state).environmentObject(chat)
+        let view = ContentView().defaultAppStorage(defaults).environmentObject(state).environmentObject(chat)
         let window = NSSize(width: 1180, height: 780)
         try render(view, size: window, name: "onboarding-demo-ribbon")
         try render(view, size: window, name: "onboarding-demo-ribbon", light: true)

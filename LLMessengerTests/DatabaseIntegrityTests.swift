@@ -111,7 +111,7 @@ final class DatabaseIntegrityTests: XCTestCase {
                 database,
                 sql: "SELECT name FROM sqlite_master WHERE type = 'index'"
             ))
-            XCTAssertTrue(indexes.contains("triageEvents_on_service_messageId"))
+            XCTAssertTrue(indexes.contains("triageEvents_on_service_conversation_messageId"))
         }
     }
 
@@ -127,8 +127,8 @@ final class DatabaseIntegrityTests: XCTestCase {
 
     // MARK: - Duplicate message constraint
 
-    func testDuplicateServiceMessageIdIsRejectedByUniqueConstraint() throws {
-        // messages has UNIQUE(service, messageId) — duplicate inserts with .ignore don't double-store
+    func testDuplicateMessageIdentityIsRejectedByUniqueConstraint() throws {
+        // messages has UNIQUE(service, conversationId, messageId) — duplicate inserts with .ignore don't double-store
         let db = try makeDB()
         try db.dbQueue.write { d in
             var m1 = Message(briefId: nil, service: "signal", conversationId: "c1",
@@ -142,7 +142,7 @@ final class DatabaseIntegrityTests: XCTestCase {
             try m2.insert(d, onConflict: .ignore)
 
             let count = try Message.filter(Column("messageId") == "msg-dup").fetchCount(d)
-            XCTAssertEqual(count, 1, "Duplicate (service, messageId) must not be stored — UNIQUE constraint + INSERT OR IGNORE")
+            XCTAssertEqual(count, 1, "Duplicate (service, conversationId, messageId) must not be stored — UNIQUE constraint + INSERT OR IGNORE")
 
             let stored = try Message.filter(Column("messageId") == "msg-dup").fetchOne(d)
             XCTAssertEqual(stored?.text, "First", "Original message must be preserved on conflict")

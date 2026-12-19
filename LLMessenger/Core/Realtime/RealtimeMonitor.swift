@@ -132,18 +132,25 @@ actor RealtimeMonitor {
             while true {
                 guard let strongSelf = self, await strongSelf.isRunning else { return }
                 guard !UserDefaults.standard.bool(forKey: "realtimeFirewallDisabled") else { return }
-                try? await Task.sleep(for: .seconds(Self.pollIntervalSeconds))
+                let interval = Self.pollIntervalSeconds
+                try? await Task.sleep(for: .seconds(interval))
                 guard let strongSelf2 = self, await strongSelf2.isRunning else { return }
-                await strongSelf2.pollAdapter(serviceID: serviceID, adapter: adapter)
+                // Look back one full interval plus a 5s overlap to catch messages between ticks.
+                let config = FetchConfig(mode: .byTime(since: Date().addingTimeInterval(-(interval + 5))))
+                await strongSelf2.pollAdapter(serviceID: serviceID, adapter: adapter, config: config)
             }
         }
         pollTasks.append(task)
     }
 
-    private func pollAdapter(serviceID: String, adapter: any MessengerAdapter) async {
-        // Look back one full interval plus a 5s overlap so no message slips between ticks.
-        let since = Date().addingTimeInterval(-(Self.pollIntervalSeconds + 5))
-        let config = FetchConfig(mode: .byTime(since: since))
+    func pollAdapter(serviceID: String, adapter: any MessengerAdapter, config: FetchConfig) async {
+        if serviceID == "telegram" {
+            // The monitor retains its launch-time adapters even after settings
+            // unregister one. A sign-in helper must not be used to poll while disabled.
+            guard (try? await db.dbQueue.read { db in
+                try (ServiceConfig.fetchOne(db, key: serviceID) ?? .default(for: serviceID)).enabled
+            }) == true else { return }
+        }
         _ = try? await ingestionCoordinator.ingest(
             service: serviceID,
             adapter: adapter,
@@ -243,7 +250,8 @@ actor RealtimeMonitor {
                     SELECT m.*
                     FROM messages m
                     LEFT JOIN triageEvents t
-                      ON t.service = m.service AND t.messageId = m.messageId
+                      ON t.service = m.service AND t.conversationId = m.conversationId
+                     AND t.messageId = m.messageId
                     WHERE m.isSent = 0 AND m.timestamp >= ? AND t.id IS NULL
                     ORDER BY m.timestamp ASC
                     LIMIT 500

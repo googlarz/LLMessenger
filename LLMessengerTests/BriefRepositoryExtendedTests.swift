@@ -112,7 +112,7 @@ final class BriefRepositoryExtendedTests: XCTestCase {
             try m.insert(d)
         }
 
-        try repo.markAsSent(messageID: "msg-123", service: "signal")
+        try repo.markAsSent(messageID: "msg-123", service: "signal", conversationID: "c1")
 
         let msg = try db.dbQueue.read { d in
             try Message.filter(Column("messageId") == "msg-123").fetchOne(d)
@@ -136,7 +136,7 @@ final class BriefRepositoryExtendedTests: XCTestCase {
             try m2.insert(d)
         }
 
-        try repo.markAsSent(messageID: "msg-target", service: "signal")
+        try repo.markAsSent(messageID: "msg-target", service: "signal", conversationID: "c1")
 
         let other = try db.dbQueue.read { d in
             try Message.filter(Column("messageId") == "msg-other").fetchOne(d)
@@ -145,8 +145,8 @@ final class BriefRepositoryExtendedTests: XCTestCase {
                        "markAsSent must only update the targeted message — other messages must remain unchanged")
     }
 
-    func testMarkAsSentIsScopedToService() throws {
-        // Same messageId on different services — only the matching service's message is updated
+    func testMarkAsSentIsScopedToServiceAndConversation() throws {
+        // Only the matching service and conversation are updated.
         let db = try makeDB()
         let repo = makeRepo(db)
 
@@ -157,14 +157,18 @@ final class BriefRepositoryExtendedTests: XCTestCase {
             var m2 = Message(briefId: nil, service: "telegram", conversationId: "c2",
                              conversationName: nil, messageId: "shared-id",
                              sender: "Bob", text: "Hey", timestamp: Date(), isSent: false)
+            var otherSignal = Message(briefId: nil, service: "signal", conversationId: "c2",
+                                      messageId: "shared-id", sender: "Eve", text: "Other", timestamp: Date(), isSent: false)
             try m1.insert(d)
             try m2.insert(d)
+            try otherSignal.insert(d)
         }
 
-        try repo.markAsSent(messageID: "shared-id", service: "signal")
+        try repo.markAsSent(messageID: "shared-id", service: "signal", conversationID: "c1")
 
         let signalMsg = try db.dbQueue.read { d in
             try Message.filter(Column("service") == "signal")
+                .filter(Column("conversationId") == "c1")
                 .filter(Column("messageId") == "shared-id")
                 .fetchOne(d)
         }
@@ -173,6 +177,13 @@ final class BriefRepositoryExtendedTests: XCTestCase {
                 .filter(Column("messageId") == "shared-id")
                 .fetchOne(d)
         }
+        let otherSignal = try db.dbQueue.read { d in
+            try Message.filter(Column("service") == "signal")
+                .filter(Column("conversationId") == "c2")
+                .filter(Column("messageId") == "shared-id")
+                .fetchOne(d)
+        }
+        XCTAssertEqual(otherSignal?.isSent, false)
         XCTAssertTrue(signalMsg?.isSent == true, "markAsSent(service:'signal') must mark the signal message as sent")
         XCTAssertFalse(telegramMsg?.isSent ?? true, "markAsSent(service:'signal') must NOT affect the telegram message with the same ID")
     }

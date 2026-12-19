@@ -18,6 +18,11 @@ final class iMessageAdapter: MessengerAdapter, @unchecked Sendable {
         self.dbPath = NSHomeDirectory() + "/Library/Messages/chat.db"
     }
 
+    init(database: DatabaseQueue) {
+        self.dbPath = database.path
+        self.dbQueue = database
+    }
+
     // MARK: - MessengerAdapter
 
     func start() async throws {
@@ -60,19 +65,22 @@ final class iMessageAdapter: MessengerAdapter, @unchecked Sendable {
 
         // Convert the fetch window to Mac absolute time (nanoseconds).
         let sinceNs: Int64
+        let limit: Int?
         switch config.mode {
         case .byTime(let since):
             sinceNs = Int64((since.timeIntervalSince1970 - kMacEpochOffset) * 1_000_000_000)
-        case .byCount:
-            // byCount is not naturally expressible with the chat.db schema;
-            // fall back to 7 days so the query is still bounded.
+            limit = nil
+        case .byCount(let last):
             sinceNs = Int64((Date().addingTimeInterval(-7 * 86400).timeIntervalSince1970 - kMacEpochOffset) * 1_000_000_000)
+            limit = last
         }
 
-        let rows: [(chatGUID: String, displayName: String, style: Int64,
-                     handleID: String, text: String, dateNs: Int64, msgRowid: Int64,
-                     isFromMe: Bool)]
+        if limit == 0 { return AdapterFetchResult(conversations: []) }
 
+        typealias MessageRow = (chatGUID: String, displayName: String, style: Int64,
+                                handleID: String, text: String, dateNs: Int64, msgRowid: Int64,
+                                isFromMe: Bool)
+        let rows: [MessageRow]
         rows = try await dbQueue.read { db in
             // Discover the attributed body column name (varies by macOS version).
             let allowedAttrColumns: Set<String> = ["attributedBody", "attributed_body"]
@@ -82,6 +90,9 @@ final class iMessageAdapter: MessengerAdapter, @unchecked Sendable {
 
             let attrSelect = safeAttrCol.map { ", m.\($0) AS attr_body" } ?? ""
             let attrWhere = safeAttrCol.map { " OR m.\($0) IS NOT NULL" } ?? ""
+            // The count applies to usable messages, including decoded attributed
+            // bodies. Walk newest first until enough rows survive decoding.
+            let order = limit == nil ? "ASC" : "DESC"
             let sql = """
                 SELECT
                     c.guid        AS chat_guid,
@@ -98,9 +109,11 @@ final class iMessageAdapter: MessengerAdapter, @unchecked Sendable {
                 LEFT JOIN handle h        ON m.handle_id = h.rowid
                 WHERE (m.text IS NOT NULL AND m.text != ''\(attrWhere))
                   AND m.date   > ?
-                ORDER BY m.date ASC
+                ORDER BY m.date \(order), m.rowid \(order), cmj.rowid \(order)
             """
-            return try Row.fetchAll(db, sql: sql, arguments: [sinceNs]).compactMap { row in
+            let cursor = try Row.fetchCursor(db, sql: sql, arguments: [sinceNs])
+            var accepted: [MessageRow] = []
+            while let row = try cursor.next() {
                 let rawText = row["text"] as? String ?? ""
                 let text: String
                 if !rawText.isEmpty {
@@ -114,7 +127,7 @@ final class iMessageAdapter: MessengerAdapter, @unchecked Sendable {
                       let guid  = row["chat_guid"] as? String,
                       let ns    = row["date_ns"]   as? Int64,
                       let rowid = row["msg_rowid"] as? Int64
-                else { return nil }
+                else { continue }
                 let style: Int64 = row["style"]       ?? 45
                 let name: String = row["display_name"] ?? ""
                 let fromMe: Bool = (row["is_from_me"] as? Int64 ?? 0) == 1
@@ -129,52 +142,136 @@ final class iMessageAdapter: MessengerAdapter, @unchecked Sendable {
                     }
                 }
                 // Drop sent messages we can't attribute to a conversation.
-                if handle.isEmpty && fromMe { return nil }
-                return (chatGUID: guid, displayName: name, style: style,
-                        handleID: handle, text: text, dateNs: ns, msgRowid: rowid,
-                        isFromMe: fromMe)
+                if handle.isEmpty && fromMe { continue }
+                accepted.append((chatGUID: guid, displayName: name, style: style,
+                                 handleID: handle, text: text, dateNs: ns, msgRowid: rowid,
+                                 isFromMe: fromMe))
+                if accepted.count == limit { break }
             }
-        }
-
-        // For byCount mode, trim to the requested limit.
-        let trimmed: [(chatGUID: String, displayName: String, style: Int64,
-                        handleID: String, text: String, dateNs: Int64, msgRowid: Int64,
-                        isFromMe: Bool)]
-        if case .byCount(let limit) = config.mode {
-            trimmed = Array(rows.suffix(limit))
-        } else {
-            trimmed = rows
+            if limit != nil { accepted.reverse() }
+            return accepted
         }
 
         let groupParticipants = try await loadGroupParticipants(db: dbQueue)
         return AdapterFetchResult(conversations: Self.group(
-            rows: trimmed, contactNames: contactNames, groupParticipants: groupParticipants
+            rows: rows, contactNames: contactNames, groupParticipants: groupParticipants
         ))
     }
 
-    func send(conversationID: String, text: String) async throws {
-        // Fixed AppleScript with no user data interpolated — conversationID and text
-        // are passed as separate argv elements to eliminate injection risk entirely.
+    func sendArguments(conversationID: String, text: String) async throws -> [String] {
+        guard let dbQueue else {
+            throw AdapterError.sendFailed("Messages database is unavailable. Cannot determine the conversation's route.")
+        }
+
+        // DM IDs are still bare handles and group IDs are still chat GUIDs. Resolve
+        // against the local store at send time, independently of the fetch window.
+        let route = try await dbQueue.read { db in
+            try Row.fetchOne(db, sql: """
+                SELECT c.guid, c.style, c.service_name, h.service AS message_service,
+                       (
+                           SELECT ch.service
+                           FROM chat_handle_join chj
+                           JOIN handle ch ON ch.rowid = chj.handle_id
+                           WHERE chj.chat_id = c.rowid AND ch.id = :conversation
+                           LIMIT 1
+                       ) AS contact_service
+                FROM chat c
+                LEFT JOIN chat_message_join cmj ON cmj.chat_id = c.rowid
+                LEFT JOIN message m ON m.rowid = cmj.message_id
+                LEFT JOIN handle h ON h.rowid = m.handle_id
+                WHERE c.guid = :conversation OR (COALESCE(c.style, 45) != 43 AND (
+                    substr(c.guid, instr(c.guid, ';-;') + 3) = :conversation AND instr(c.guid, ';-;') > 0
+                    OR EXISTS (
+                        SELECT 1 FROM chat_handle_join chj
+                        JOIN handle ch ON ch.rowid = chj.handle_id
+                        WHERE chj.chat_id = c.rowid AND ch.id = :conversation
+                    )
+                    OR h.id = :conversation
+                ))
+                ORDER BY CASE WHEN m.is_from_me = 0 THEN 0 ELSE 1 END,
+                         m.date DESC, m.rowid DESC, c.rowid DESC
+                LIMIT 1
+                """, arguments: ["conversation": conversationID]).map { row in
+                    let guid: String = row["guid"]
+                    let style: Int64 = row["style"] ?? 45
+                    let channels: [String?] = [
+                        row["service_name"], row["message_service"],
+                        guid.split(separator: ";", maxSplits: 1).first.map(String.init),
+                        row["contact_service"]
+                    ]
+                    return (guid: guid, isGroup: style == 43,
+                            service: channels.compactMap(SendService.init).first)
+                }
+        }
+
+        let target: String
+        let sendCommand: String
+        if let route, route.isGroup {
+            target = route.guid
+            let chats = route.service.map {
+                """
+                set targetService to first account whose service type = \($0.rawValue)
+                set targetChats to (every chat of targetService whose id is chatID)
+                """
+            } ?? "set targetChats to (every chat whose id is chatID)"
+            sendCommand = """
+                \(chats)
+                if (count of targetChats) = 0 then error "Messages group chat is unavailable."
+                send msgText to item 1 of targetChats
+                """
+        } else {
+            let service: SendService
+            if let route {
+                guard let resolved = route.service else {
+                    throw AdapterError.sendFailed("Cannot determine the Messages service for this conversation.")
+                }
+                service = resolved
+            } else {
+                guard !conversationID.contains(";+;") else {
+                    throw AdapterError.sendFailed("Messages group chat is unavailable.")
+                }
+                // A recipient with no local chat uses the existing new-DM default.
+                service = .imessage
+            }
+            target = conversationID
+            sendCommand = """
+                set targetService to first account whose service type = \(service.rawValue)
+                set targetParticipant to first participant of targetService whose handle is chatID
+                send msgText to targetParticipant
+                """
+        }
+
+        // Only fixed script fragments and service constants are interpolated.
         let script = """
         on run argv
             set chatID to item 1 of argv
             set msgText to item 2 of argv
             tell application "Messages"
-                set targetChats to (every chat whose id is chatID)
-                if (count of targetChats) > 0 then
-                    send msgText to item 1 of targetChats
-                else
-                    set targetService to 1st service whose service type = iMessage
-                    set targetBuddy to buddy chatID of targetService
-                    send msgText to targetBuddy
-                end if
+                \(sendCommand)
             end tell
         end run
         """
+        return ["-e", script, "--", target, text]
+    }
 
+    private enum SendService: String {
+        case imessage = "iMessage"
+        case sms = "SMS"
+
+        init?(_ value: String?) {
+            switch value?.lowercased() {
+            case "imessage": self = .imessage
+            case "sms", "rcs": self = .sms
+            default: return nil
+            }
+        }
+    }
+
+    func send(conversationID: String, text: String) async throws {
+        let arguments = try await sendArguments(conversationID: conversationID, text: text)
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", script, "--", conversationID, text]
+        proc.arguments = arguments
         let errPipe = Pipe()
         proc.standardError = errPipe
         try proc.run()
