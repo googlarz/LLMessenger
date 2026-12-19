@@ -704,6 +704,57 @@ final class AppDatabase: @unchecked Sendable {
                 table.column("configsJSON", .text).notNull()
             }
         }
+        migrator.registerMigration("v38_conversation_scoped_message_identity", foreignKeyChecks: .deferred) { db in
+            // GRDB disables foreign keys before the transaction and checks them before
+            // commit. This keeps DROP TABLE from clearing or cascading child rows.
+            let dependentSQL = try String.fetchAll(db, sql: """
+                SELECT sql FROM sqlite_master
+                WHERE tbl_name = 'messages' AND type IN ('index', 'trigger') AND sql IS NOT NULL
+                ORDER BY type, name
+                """)
+            let sequence = try Int64.fetchOne(db, sql: "SELECT seq FROM sqlite_sequence WHERE name = 'messages'")
+
+            try db.create(table: "messages_v38") { t in
+                t.autoIncrementedPrimaryKey("id")
+                t.column("briefId", .integer).references("briefs", onDelete: .setNull)
+                t.column("service", .text).notNull()
+                t.column("conversationId", .text).notNull()
+                t.column("messageId", .text).notNull()
+                t.column("sender", .text).notNull()
+                t.column("text", .text).notNull()
+                t.column("timestamp", .datetime).notNull()
+                t.column("isSent", .boolean).notNull().defaults(to: false)
+                t.column("conversationName", .text)
+                t.uniqueKey(["service", "conversationId", "messageId"])
+            }
+            // Copy inside SQLite, preserving rowids so the external-content FTS
+            // index and the brief source/job links continue to resolve.
+            try db.execute(sql: """
+                INSERT INTO messages_v38
+                    (id, briefId, service, conversationId, messageId, sender, text, timestamp, isSent, conversationName)
+                SELECT id, briefId, service, conversationId, messageId, sender, text, timestamp, isSent, conversationName
+                FROM messages
+                """)
+            try db.drop(table: "messages")
+            try db.rename(table: "messages_v38", to: "messages")
+            if let sequence {
+                try db.execute(
+                    sql: "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'messages'",
+                    arguments: [sequence]
+                )
+            }
+            for sql in dependentSQL {
+                try db.execute(sql: sql)
+            }
+
+            try db.drop(index: "triageEvents_on_service_messageId")
+            try db.create(
+                index: "triageEvents_on_service_conversation_messageId",
+                on: "triageEvents",
+                columns: ["service", "conversationId", "messageId"],
+                unique: true
+            )
+        }
         return migrator
     }
 

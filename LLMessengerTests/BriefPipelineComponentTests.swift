@@ -95,7 +95,7 @@ final class BriefPipelineComponentTests: XCTestCase {
         let mapped = try BriefOutputProcessor.buildCardRecords(
             [card],
             briefID: 7,
-            sourceMessagesByService: ["signal": ["m1": source]],
+            sourceMessagesByIdentity: [source.identity: source],
             now: timestamp
         )
 

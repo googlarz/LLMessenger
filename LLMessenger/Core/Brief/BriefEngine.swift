@@ -249,7 +249,7 @@ final class BriefEngine {
         var totalPeople = 0
         var parsedServices: Set<String> = []
         var failedServices: Set<String> = []
-        var sourceMessagesByService: [String: [String: Message]] = [:]
+        var sourceMessagesByIdentity: [Message.Identity: Message] = [:]
         var succeededMessages: [Message] = []
         var promptProvenance = BriefProvenance()
 
@@ -257,7 +257,7 @@ final class BriefEngine {
             let service: String
             let cards: [BriefCard]
             let stats: (messages: Int, threads: Int, people: Int)
-            let sourceMessages: [String: Message]
+            let sourceMessages: [Message.Identity: Message]
             let succeededMessages: [Message]
             let hadFailures: Bool
             /// Conversations whose content was in this service's prompt.
@@ -411,7 +411,7 @@ final class BriefEngine {
                                 coveredConversations.contains($0.conversationId)
                             }
                             let sourceMessages = Dictionary(
-                                allPromptMessages.map { ($0.messageId, $0) },
+                                allPromptMessages.map { ($0.identity, $0) },
                                 uniquingKeysWith: { first, _ in first }
                             )
                             return ServiceResult(
@@ -460,7 +460,7 @@ final class BriefEngine {
         for res in results {
             if !res.succeededMessages.isEmpty {
                 parsedServices.insert(res.service)
-                sourceMessagesByService[res.service] = res.sourceMessages
+                sourceMessagesByIdentity.merge(res.sourceMessages, uniquingKeysWith: { first, _ in first })
                 succeededMessages.append(contentsOf: res.succeededMessages)
                 promptProvenance.formUnion(res.provenance)
                 totalMessages += res.stats.messages
@@ -527,7 +527,7 @@ final class BriefEngine {
         let (cardRecords, cardSources) = try BriefOutputProcessor.buildCardRecords(
             allCards,
             briefID: 0,
-            sourceMessagesByService: sourceMessagesByService,
+            sourceMessagesByIdentity: sourceMessagesByIdentity,
             now: now()
         )
         let failedServicesSnapshot = failedServices
@@ -563,7 +563,7 @@ final class BriefEngine {
 
         try persistConversationStates(
             allCards,
-            sourceMessagesByService: sourceMessagesByService,
+            sourceMessagesByIdentity: sourceMessagesByIdentity,
             existingStates: promptData.states
         )
         updateContactProfiles(from: allCards)
@@ -614,7 +614,7 @@ final class BriefEngine {
         var activeServices: [String] = []
         var failedServices: [String] = []
         var messagesToAttach: [Message] = []
-        var sourceMessagesByService: [String: [String: Message]] = [:]
+        var sourceMessagesByIdentity: [Message.Identity: Message] = [:]
         var promptProvenance = BriefProvenance()
 
         struct ServiceResult {
@@ -681,9 +681,13 @@ final class BriefEngine {
                             newlyStored = try self.repository.storeMessages(from: result, service: serviceID)
                             // Only show the LLM messages that haven't been briefed yet.
                             // Recent context is loaded separately by fetchBriefPromptData.
-                            let unattachedIDs = Set(newlyStored.map(\.messageId))
+                            let unattachedIDs = Set(newlyStored.map(\.identity))
                             let filteredConvs = result.conversations.compactMap { conv -> AdapterConversation? in
-                                let fresh = conv.messages.filter { unattachedIDs.contains($0.id) }
+                                let fresh = conv.messages.filter {
+                                    unattachedIDs.contains(Message.Identity(
+                                        service: serviceID, conversationId: conv.id, messageId: $0.id
+                                    ))
+                                }
                                 guard !fresh.isEmpty else { return nil }
                                 return AdapterConversation(id: conv.id, name: conv.name, type: conv.type, messages: fresh)
                             }
@@ -778,7 +782,7 @@ final class BriefEngine {
                         }
                         let promptData = try self.repository.fetchBriefPromptData(for: promptRequests)
                         let sourceMessagesByID = Dictionary(
-                            sourceMessages.map { ($0.messageId, $0) },
+                            sourceMessages.map { ($0.identity, $0) },
                             uniquingKeysWith: { first, _ in first }
                         )
 
@@ -796,7 +800,10 @@ final class BriefEngine {
                             let omitted = sorted.count - capped.count
                             let key = BriefConversationKey(service: serviceID, conversationID: conv.id)
                             let newMessages = capped.map { adapterMessage in
-                                sourceMessagesByID[adapterMessage.id] ?? Message(
+                                let identity = Message.Identity(
+                                    service: serviceID, conversationId: conv.id, messageId: adapterMessage.id
+                                )
+                                return sourceMessagesByID[identity] ?? Message(
                                     id: nil,
                                     briefId: nil,
                                     service: serviceID,
@@ -892,11 +899,11 @@ final class BriefEngine {
                                 sourceMessages: allPromptMessages
                             )
                             let coveredConversations = Set(parsed.cards.map(\.conversationId))
-                            let promptedCoveredIDs = Set(promptedNewMessages.compactMap { message -> String? in
-                                coveredConversations.contains(message.conversationId) ? message.messageId : nil
-                            })
+                            let promptedCoveredIDs = Set(promptedNewMessages.lazy.filter {
+                                coveredConversations.contains($0.conversationId)
+                            }.map(\.identity))
                             let succeededMessages = newlyStored.filter {
-                                promptedCoveredIDs.contains($0.messageId)
+                                promptedCoveredIDs.contains($0.identity)
                             }
                             return ServiceResult(
                                 service: serviceID,
@@ -934,7 +941,7 @@ final class BriefEngine {
                 activeServices.append(res.service)
                 messagesToAttach.append(contentsOf: res.newlyStored)
                 promptProvenance.formUnion(res.provenance)
-                sourceMessagesByService[res.service] = Dictionary(res.sourceMessages.map { ($0.messageId, $0) }, uniquingKeysWith: { a, _ in a })
+                sourceMessagesByIdentity.merge(res.sourceMessages.map { ($0.identity, $0) }, uniquingKeysWith: { first, _ in first })
                 totalMessages += res.stats.messages
                 totalThreads += res.stats.threads
                 totalPeople += res.stats.people
@@ -973,7 +980,7 @@ final class BriefEngine {
         let (cardRecords2, cardSources2) = try BriefOutputProcessor.buildCardRecords(
             allCards,
             briefID: 0,
-            sourceMessagesByService: sourceMessagesByService,
+            sourceMessagesByIdentity: sourceMessagesByIdentity,
             now: now()
         )
 
@@ -999,7 +1006,7 @@ final class BriefEngine {
             return insertedID
         }
 
-        try persistConversationStates(allCards, sourceMessagesByService: sourceMessagesByService)
+        try persistConversationStates(allCards, sourceMessagesByIdentity: sourceMessagesByIdentity)
         updateContactProfiles(from: allCards)
 
         return briefID
@@ -1022,7 +1029,7 @@ final class BriefEngine {
 
     private func persistConversationStates(
         _ cards: [BriefCard],
-        sourceMessagesByService: [String: [String: Message]],
+        sourceMessagesByIdentity: [Message.Identity: Message],
         existingStates suppliedStates: [BriefConversationKey: ConversationState]? = nil
     ) throws {
         let now = Date()
@@ -1040,15 +1047,17 @@ final class BriefEngine {
         }
         let existingStates = try suppliedStates
             ?? repository.fetchConversationStates(for: conversationKeys)
+        let messagesByConversation = Dictionary(grouping: sourceMessagesByIdentity.values) {
+            BriefConversationKey(service: $0.service, conversationID: $0.conversationId)
+        }
         var statesToPersist: [ConversationState] = []
         for (_, convCards) in grouped {
             guard let firstCard = convCards.first else { continue }
             let service = firstCard.service
             let convId = firstCard.conversationId
 
-            let serviceMessages = sourceMessagesByService[service].map { Array($0.values) } ?? []
-            let conversationMessages = serviceMessages
-                .filter { $0.conversationId == convId }
+            let key = BriefConversationKey(service: service, conversationID: convId)
+            let conversationMessages = (messagesByConversation[key] ?? [])
                 .sorted(by: BriefPromptAssembler.messageSortAscending)
             let latestMessageID = conversationMessages.last?.messageId
             let participants = Array(Set(conversationMessages.map { $0.sender })).sorted()

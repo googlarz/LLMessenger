@@ -31,12 +31,12 @@ final class PollEngine {
         configs[adapter.serviceID] = config
     }
 
-    func unregister(serviceID: String) {
+    func unregister(serviceID: String, stopAdapter: Bool = true) {
         timers[serviceID]?.invalidate()
         timers[serviceID] = nil
         nextFireDates.removeValue(forKey: serviceID)
         configs.removeValue(forKey: serviceID)
-        if let adapter = adapters.removeValue(forKey: serviceID) {
+        if let adapter = adapters.removeValue(forKey: serviceID), stopAdapter {
             adapter.stop()
         }
     }
@@ -117,7 +117,12 @@ final class PollEngine {
     // Public: poll one service and fire onPollSucceeded if new messages arrived.
     // Only fires for eager services — on_demand services store messages without auto-briefing.
     // Skips onPollSucceeded if pollAll() is already in flight to avoid duplicate notifications.
-    func pollNow(serviceID: String) async throws {
+    func pollNow(serviceID: String, waitForCurrentPoll: Bool = false) async throws {
+        // A stopped Telegram helper wakes its in-flight request. Wait for the
+        // previous poll to release its slot before trying to start the helper.
+        while waitForCurrentPoll && inFlight.contains(serviceID) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
         let isEager = configs[serviceID]?.resolvedPrivacyMode == .eager
         if try await pollOnce(serviceID: serviceID) && isEager && pollAllInvocationCount == 0 {
             await onPollSucceeded?()

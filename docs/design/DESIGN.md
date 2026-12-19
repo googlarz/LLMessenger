@@ -49,10 +49,16 @@ read as quotations).
 
 ## Snapshots
 
-`LLMessengerTests/DesignSnapshotTests` renders fixture PNGs to
-`docs/design/snapshots/<tag>/`:
+The snapshot suites write PNGs to a temporary directory on normal test runs.
+To refresh `docs/design/snapshots/current/`, opt into recording:
 
+```sh
+TEST_RUNNER_LLMESSENGER_RECORD_SNAPSHOTS=1 xcodebuild test -scheme LLMessenger \
+  -only-testing:LLMessengerTests/DesignSnapshotTests \
+  -only-testing:LLMessengerTests/OnboardingSnapshotTests \
+  -only-testing:LLMessengerTests/ReplyFlowSnapshotTests \
+  -only-testing:LLMessengerTests/SettingsSnapshotTests
 ```
-TEST_RUNNER_SNAPSHOT_TAG=current xcodebuild test -scheme LLMessenger \
-  -only-testing:LLMessengerTests/DesignSnapshotTests
-```
+
+Set `TEST_RUNNER_SNAPSHOT_TAG` to record into a different subdirectory.
+The tests check point dimensions, visible pixel variation and unique names.

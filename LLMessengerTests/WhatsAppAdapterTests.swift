@@ -268,6 +268,25 @@ final class WhatsAppAdapterTests: XCTestCase {
         XCTAssertEqual(messages(result.conversations).map(\.text), ["m3", "m4"])
     }
 
+    func testByCountSQLLimitsAfterKeepingFirstCopyOfEachMessage() async throws {
+        try addChat(1, jid: aliceJID, name: "Alice")
+        for id in 1...8 {
+            try addMessage(id, chat: 1, stanza: "A\(id)", text: "m\(id)",
+                           at: t0.addingTimeInterval(Double(id / 2)))
+        }
+        try addMessage(9, chat: 1, stanza: "A1", text: "late duplicate of an old message",
+                       at: t0.addingTimeInterval(10))
+        try addMessage(10, chat: 1, stanza: "A7", text: "late duplicate of a recent message",
+                       at: t0.addingTimeInterval(11))
+        let adapter = makeAdapter()
+        try await adapter.start()
+        let result = try await adapter.fetch(config: FetchConfig(mode: .byCount(last: 3)))
+        XCTAssertEqual(messages(result.conversations).map(\.text), ["m6", "m7", "m8"])
+        XCTAssertTrue(WhatsAppAdapter.messageQuery(limit: 3).contains("LIMIT ?"))
+        let empty = try await adapter.fetch(config: FetchConfig(mode: .byCount(last: 0)))
+        XCTAssertTrue(empty.conversations.isEmpty)
+    }
+
     func testResyncWithNewPrimaryKeysDoesNotDuplicate() async throws {
         try addChat(1, jid: aliceJID, name: "Alice")
         try addMessage(1, chat: 1, stanza: "A1", text: "hello", at: t0)
