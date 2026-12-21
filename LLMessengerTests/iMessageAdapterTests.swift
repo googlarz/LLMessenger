@@ -61,6 +61,40 @@ final class iMessageAdapterTests: XCTestCase {
         }
     }
 
+    func testSentDMKeepsItsChatRecipientWhenMessageHandleAppears() async throws {
+        let chatDB = try makeChatDB()
+        try addChat(1, service: "iMessage", to: chatDB)
+        try addMessage(1, chat: 1, text: "Sent message", to: chatDB, fromMe: true)
+        try await chatDB.write { db in
+            try db.execute(sql: "UPDATE message SET handle_id = NULL WHERE rowid = 1")
+        }
+
+        let adapter = iMessageAdapter(database: chatDB)
+        let store = try AppDatabase(inMemory: true)
+        let ingestion = MessageIngestionCoordinator(database: store)
+        let since = Date().addingTimeInterval(-3600)
+        let first = try await ingestion.ingest(
+            service: adapter.serviceID, adapter: adapter, config: FetchConfig(mode: .byTime(since: since))
+        )
+
+        XCTAssertEqual(first.newMessages.map(\.conversationId), [handle])
+
+        try await chatDB.write { db in
+            try db.execute(sql: "INSERT INTO handle (rowid, id, service) VALUES (2, 'alias@example.test', 'iMessage')")
+            try db.execute(sql: "UPDATE message SET handle_id = 2 WHERE rowid = 1")
+        }
+        let replay = try await ingestion.ingest(
+            service: adapter.serviceID, adapter: adapter, config: FetchConfig(mode: .byCount(last: 10))
+        )
+
+        XCTAssertEqual(replay.messageCount, 1)
+
+        let conversationIDs = try await store.dbQueue.read { db in
+            try String.fetchAll(db, sql: "SELECT conversationId FROM messages WHERE messageId = 'imsg-1' ORDER BY id")
+        }
+        XCTAssertEqual(conversationIDs, [handle])
+    }
+
     func testMergedDMKeepsItsIDAndRepliesUsingLatestIncomingService() async throws {
         let db = try makeChatDB()
         try addChat(1, service: "iMessage", to: db)
