@@ -131,15 +131,13 @@ final class iMessageAdapter: MessengerAdapter, @unchecked Sendable {
                 let style: Int64 = row["style"]       ?? 45
                 let name: String = row["display_name"] ?? ""
                 let fromMe: Bool = (row["is_from_me"] as? Int64 ?? 0) == 1
-                // For sent DM messages, m.handle_id is NULL (you're the sender).
-                // Extract the recipient contact from the chat GUID instead.
+                // For sent DMs, prefer the chat's recipient even if Messages
+                // later fills in the message's handle. This is also a send route.
                 // Format: "iMessage;-;+12345678901" → "+12345678901"
                 var handle: String = row["handle_id"] ?? ""
-                if handle.isEmpty && fromMe && style != 43 {
-                    if let range = guid.range(of: ";-;") {
-                        let extracted = String(guid[range.upperBound...])
-                        if !extracted.isEmpty { handle = extracted }
-                    }
+                if fromMe && style != 43, let range = guid.range(of: ";-;") {
+                    let recipient = String(guid[range.upperBound...])
+                    if !recipient.isEmpty { handle = recipient }
                 }
                 // Drop sent messages we can't attribute to a conversation.
                 if handle.isEmpty && fromMe { continue }
