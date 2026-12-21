@@ -185,7 +185,9 @@ final class SubprocessAdapterTests: XCTestCase {
         try await nextSend.value
     }
 
-    private func legacyAdapter(timeout: TimeInterval = 0.25) throws -> SubprocessAdapter {
+    // The timeout also bounds the restarted helper's init, so it has to leave
+    // room for a Python start on a busy machine; the helper outlasts it.
+    private func legacyAdapter(timeout: TimeInterval = 1) throws -> SubprocessAdapter {
         try scriptedAdapter("""
         import json, pathlib, sys, time
 
@@ -197,7 +199,7 @@ final class SubprocessAdapterTests: XCTestCase {
                 result = {"success": True}
             elif req["text"] == "slow":
                 pathlib.Path(__file__ + ".started").touch()
-                time.sleep(1)
+                time.sleep(4)
                 result = {"success": True}
             else:
                 result = {"success": False, "error": "second send rejected"}
