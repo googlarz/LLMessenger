@@ -197,8 +197,8 @@ final class iMessageAdapter: MessengerAdapter, @unchecked Sendable {
                         guid.split(separator: ";", maxSplits: 1).first.map(String.init),
                         row["contact_service"]
                     ]
-                    return (guid: guid, isGroup: style == 43,
-                            service: channels.compactMap(SendService.init).first)
+                    let service: SendService? = channels.lazy.compactMap { SendService($0) }.first
+                    return (guid: guid, isGroup: style == 43, service: service)
                 }
         }
 

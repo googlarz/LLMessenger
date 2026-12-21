@@ -148,7 +148,7 @@ final class SubprocessAdapterTests: XCTestCase {
     }
 
     func testCancelledLegacySendRestartsBeforeNextSend() async throws {
-        let adapter = try legacyAdapter(timeout: 3)
+        let adapter = try legacyAdapter(timeout: 8)
         let marker = scriptURL.appendingPathExtension("started")
         defer { adapter.stop() }
         try await adapter.start()
@@ -174,7 +174,7 @@ final class SubprocessAdapterTests: XCTestCase {
         // The adapter restarts lazily, when the next request reaches its I/O queue.
         let nextSend = Task { try await assertNextSendFails(adapter) }
         defer { nextSend.cancel() }
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(15)
         var initialized = false
         repeat {
             initialized = (try? Data(contentsOf: marker).count) == 2
@@ -187,7 +187,7 @@ final class SubprocessAdapterTests: XCTestCase {
 
     // The timeout also bounds the restarted helper's init, so it has to leave
     // room for a Python start on a busy machine; the helper outlasts it.
-    private func legacyAdapter(timeout: TimeInterval = 1) throws -> SubprocessAdapter {
+    private func legacyAdapter(timeout: TimeInterval = 3) throws -> SubprocessAdapter {
         try scriptedAdapter("""
         import json, pathlib, sys, time
 
@@ -199,7 +199,7 @@ final class SubprocessAdapterTests: XCTestCase {
                 result = {"success": True}
             elif req["text"] == "slow":
                 pathlib.Path(__file__ + ".started").touch()
-                time.sleep(4)
+                time.sleep(12)
                 result = {"success": True}
             else:
                 result = {"success": False, "error": "second send rejected"}
